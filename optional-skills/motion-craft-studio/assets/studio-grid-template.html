@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Motion Craft Studio — Interactive Showcase</title>
+  <style>
+    :root {
+      --shell-bg: #111110;
+      --shell-panel: #181816;
+      --shell-border: rgba(255, 255, 255, 0.09);
+      --shell-ink: #f3f1ec;
+      --shell-muted: #9a968c;
+      --shell-accent: #e5b869;
+    }
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      height: 100%;
+      background: var(--shell-bg);
+      color: var(--shell-ink);
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    .app {
+      display: grid;
+      grid-template-columns: 310px 1fr;
+      height: 100vh;
+      overflow: hidden;
+    }
+    .rail {
+      background: var(--shell-panel);
+      border-right: 1px solid var(--shell-border);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+    .rail-head {
+      padding: 20px 20px 16px;
+      border-bottom: 1px solid var(--shell-border);
+    }
+    .kicker {
+      font-family: 'JetBrains Mono', ui-monospace, monospace;
+      font-size: 10px;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      color: var(--shell-accent);
+      margin-bottom: 6px;
+    }
+    .rail-head h1 {
+      font-size: 17px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+    }
+    .rail-head p {
+      font-size: 12px;
+      color: var(--shell-muted);
+      margin-top: 4px;
+      line-height: 1.45;
+    }
+    .cards {
+      flex: 1;
+      overflow-y: auto;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .card {
+      text-align: left;
+      width: 100%;
+      background: rgba(255, 255, 255, 0.02);
+      border: 1px solid var(--shell-border);
+      border-radius: 10px;
+      padding: 12px 13px;
+      color: inherit;
+      cursor: pointer;
+      transition: background 160ms ease, border-color 160ms ease;
+    }
+    .card:hover { background: rgba(255, 255, 255, 0.05); }
+    .card.active {
+      background: rgba(255, 255, 255, 0.075);
+      border-color: rgba(255, 255, 255, 0.28);
+    }
+    .card-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+    .swatches { display: flex; gap: 4px; }
+    .swatch {
+      width: 10px;
+      height: 10px;
+      border-radius: 999px;
+      border: 1px solid rgba(255, 255, 255, 0.25);
+    }
+    .tag {
+      font-family: 'JetBrains Mono', ui-monospace, monospace;
+      font-size: 10px;
+      color: var(--shell-muted);
+      letter-spacing: 0.04em;
+    }
+    .card-title { font-size: 13.5px; font-weight: 600; margin-bottom: 3px; }
+    .card-sub { font-size: 11.5px; color: var(--shell-muted); line-height: 1.4; }
+
+    .workspace {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      min-height: 0;
+    }
+    .toolbar {
+      height: 54px;
+      padding: 0 20px;
+      border-bottom: 1px solid var(--shell-border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: var(--shell-panel);
+    }
+    .meta { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+    .meta-title { font-size: 14px; font-weight: 600; white-space: nowrap; }
+    .meta-hint {
+      font-family: 'JetBrains Mono', ui-monospace, monospace;
+      font-size: 11px;
+      color: var(--shell-muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .controls { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+    .btn {
+      height: 30px;
+      padding: 0 11px;
+      border-radius: 7px;
+      border: 1px solid var(--shell-border);
+      background: rgba(255, 255, 255, 0.03);
+      color: var(--shell-ink);
+      font-size: 12px;
+      cursor: pointer;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .btn:hover { background: rgba(255, 255, 255, 0.08); }
+    .btn.active { background: var(--shell-ink); color: #111; border-color: transparent; }
+
+    .stage-wrap {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      background: radial-gradient(circle at 50% 40%, #1d1c19, #0d0d0c 72%);
+      min-height: 0;
+    }
+    .frame-shell {
+      width: 100%;
+      height: 100%;
+      border-radius: 14px;
+      overflow: hidden;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      box-shadow: 0 28px 80px rgba(0, 0, 0, 0.55);
+      transition: width 240ms ease, height 240ms ease;
+      background: #000;
+    }
+    .frame-shell.mobile {
+      width: 390px;
+      max-width: 100%;
+      height: min(720px, 100%);
+      border-radius: 28px;
+    }
+    iframe {
+      width: 100%;
+      height: 100%;
+      border: 0;
+      display: block;
+    }
+    @media (max-width: 860px) {
+      .app { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; }
+      .rail { border-right: 0; border-bottom: 1px solid var(--shell-border); max-height: 210px; min-width: 0; overflow: hidden; }
+      .cards { flex-direction: row; overflow-x: auto; overflow-y: hidden; }
+      .card { min-width: 210px; flex-shrink: 0; }
+      .meta-hint { display: none; }
+      #btn-viewport { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <aside class="rail">
+      <div class="rail-head">
+        <div class="kicker">Motion Craft Studio</div>
+        <h1>Zero-Dependency Finals</h1>
+        <p>Single active WebGL2/Canvas stage. Keyboard ←/→ to switch demos.</p>
+      </div>
+      <div class="cards" id="cards"></div>
+    </aside>
+    <main class="workspace">
+      <header class="toolbar">
+        <div class="meta">
+          <span class="meta-title" id="active-title">—</span>
+          <span class="meta-hint" id="active-hint"></span>
+        </div>
+        <div class="controls">
+          <button class="btn active" data-speed="1">1×</button>
+          <button class="btn" data-speed="0.5">0.5×</button>
+          <button class="btn" data-speed="1.6">1.6×</button>
+          <button class="btn" id="btn-pause">Pause</button>
+          <button class="btn" id="btn-viewport">Mobile</button>
+          <a class="btn" id="btn-open" target="_blank" rel="noopener">Standalone ↗</a>
+        </div>
+      </header>
+      <section class="stage-wrap">
+        <div class="frame-shell" id="frame-shell">
+          <iframe id="stage-frame" sandbox="allow-scripts" title="Interactive Motion Demo"></iframe>
+        </div>
+      </section>
+    </main>
+  </div>
+  <script>
+    (() => {
+      // Populate DEMOS with your standalone single-file HTML pieces
+      const DEMOS = [
+        {
+          id: "sample",
+          title: "Sample Piece",
+          subtitle: "Replace with your divergent demo entry",
+          pipeline: "WebGL2 · SDF",
+          hint: "Move pointer to interact",
+          file: "./single-file-template.html",
+          swatches: ["#f3ede0", "#171614", "#c83e2b"]
+        }
+      ];
+
+      let activeIdx = 0;
+      let speed = 1;
+      let paused = false;
+      let mobile = false;
+
+      const cardsEl = document.getElementById("cards");
+      const frame = document.getElementById("stage-frame");
+      const frameShell = document.getElementById("frame-shell");
+      const titleEl = document.getElementById("active-title");
+      const hintEl = document.getElementById("active-hint");
+      const openEl = document.getElementById("btn-open");
+      const pauseBtn = document.getElementById("btn-pause");
+      const vpBtn = document.getElementById("btn-viewport");
+
+      function sendTune() {
+        try {
+          frame.contentWindow?.postMessage({ type: "STUDIO_TUNE", speed, paused }, "*");
+        } catch (_) {}
+      }
+
+      const cardNodes = [];
+      function initCards() {
+        cardsEl.innerHTML = "";
+        DEMOS.forEach((d, idx) => {
+          const btn = document.createElement("button");
+          btn.className = "card";
+          btn.innerHTML = `
+            <div class="card-top">
+              <span class="tag">${d.pipeline}</span>
+              <span class="swatches">${d.swatches.map(c => `<span class="swatch" style="background:${c}"></span>`).join("")}</span>
+            </div>
+            <div class="card-title">${d.title}</div>
+            <div class="card-sub">${d.subtitle}</div>
+          `;
+          btn.addEventListener("click", () => selectDemo(idx));
+          cardsEl.appendChild(btn);
+          cardNodes.push(btn);
+        });
+      }
+
+      function selectDemo(idx) {
+        activeIdx = (idx + DEMOS.length) % DEMOS.length;
+        const d = DEMOS[activeIdx];
+        titleEl.textContent = d.title;
+        hintEl.textContent = d.hint;
+        openEl.href = d.file;
+        frame.src = d.file;
+        cardNodes.forEach((btn, i) => btn.classList.toggle("active", i === activeIdx));
+        cardNodes[activeIdx]?.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "nearest" });
+      }
+
+      frame.addEventListener("load", () => sendTune());
+      window.addEventListener("message", (event) => {
+        const d = event.data;
+        if (d && d.type === "STUDIO_NAV" && typeof d.delta === "number") {
+          selectDemo(activeIdx + d.delta);
+        }
+      });
+
+      document.querySelectorAll("[data-speed]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          speed = Number(btn.dataset.speed);
+          document.querySelectorAll("[data-speed]").forEach((b) => b.classList.toggle("active", b === btn));
+          sendTune();
+        });
+      });
+
+      pauseBtn.addEventListener("click", () => {
+        paused = !paused;
+        pauseBtn.textContent = paused ? "Resume" : "Pause";
+        pauseBtn.classList.toggle("active", paused);
+        sendTune();
+      });
+
+      vpBtn.addEventListener("click", () => {
+        mobile = !mobile;
+        frameShell.classList.toggle("mobile", mobile);
+        vpBtn.classList.toggle("active", mobile);
+        vpBtn.textContent = mobile ? "Desktop" : "Mobile";
+      });
+
+      window.addEventListener("keydown", (e) => {
+        if (e.key === "ArrowRight" || e.key === "ArrowDown") selectDemo(activeIdx + 1);
+        if (e.key === "ArrowLeft" || e.key === "ArrowUp") selectDemo(activeIdx - 1);
+      });
+
+      initCards();
+      selectDemo(0);
+    })();
+  </script>
+</body>
+</html>

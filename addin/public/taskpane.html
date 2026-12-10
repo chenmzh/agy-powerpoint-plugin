@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="ppt-live-session" content="__PPT_LIVE_SESSION_TOKEN__" />
+  <title>PowerPoint Live</title>
+  <link rel="stylesheet" href="./taskpane.css" />
+  <script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script>
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <img src="./icons/icon-32.png" alt="PowerPoint Live" class="brand-icon" />
+        <div class="brand-meta">
+          <div class="brand-title">PowerPoint Live</div>
+          <div class="status-row">
+            <span id="statusDot" class="status-dot connecting"></span>
+            <span id="statusText" class="status-text">Connecting...</span>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <section id="acpToolbar" class="toolbar">
+      <label class="select-wrap"><span class="select-label" data-i18n="model">Model</span><select id="modelSelect" disabled><option value="">Loading...</option></select></label>
+      <label class="select-wrap"><span class="select-label" data-i18n="thinking">Think</span><select id="thinkingSelect" disabled><option value="high">High</option></select></label>
+      <label class="select-wrap"><span class="select-label" data-i18n="mode">Mode</span><select id="modeSelect" disabled><option value="default">Default</option></select></label>
+    </section>
+
+    <div class="deck-banner">
+      <span id="deckBadge" class="deck-badge">Waiting for PowerPoint...</span>
+      <div class="deck-actions">
+        <button id="refreshContextBtn" class="link-btn" data-i18n="refresh">Refresh</button>
+        <button id="newSessionBtn" class="icon-btn" title="New conversation / 新对话">＋</button>
+        <button id="langToggle" class="icon-btn" title="Switch language / 切换语言">中/EN</button>
+      </div>
+    </div>
+
+    <div id="alertBanner" class="alert-banner hidden">
+      <div id="alertMessage" class="alert-message"></div>
+      <button id="reconnectBtn" class="small-btn" data-i18n="reconnect">Reconnect</button>
+    </div>
+
+    <main id="chatStream" class="chat-stream">
+      <div id="emptyState" class="empty-state">
+        <h2 data-i18n="welcomeTitle">Co-author directly in PowerPoint</h2>
+        <p data-i18n="welcomeDesc">Connected to local Antigravity via official ACP. Audit layout, refine copy in place, or insert native slides using your deck's master theme.</p>
+        <div class="quick-grid">
+          <button class="quick-chip" data-prompt-en="Inspect the active slide and critique its hierarchy, density, and clarity. Suggest concrete edits." data-prompt-zh="读取当前选中的幻灯片，从信息层级、排版密度和表达清晰度给出具体优化建议。"><span class="chip-title" data-i18n="chipAuditTitle">Audit active slide</span><span class="chip-sub" data-i18n="chipAuditSub">Layout, clarity &amp; hierarchy check</span></button>
+          <button class="quick-chip" data-prompt-en="Tighten the wording on the currently selected slide into concise executive bullets without changing the layout." data-prompt-zh="在不破坏现有版式的前提下，把当前页文字精简为更有冲击力的汇报要点，并直接原地更新。"><span class="chip-title" data-i18n="chipPolishTitle">Polish slide in place</span><span class="chip-sub" data-i18n="chipPolishSub">Rewrite text while preserving styling</span></button>
+          <button class="quick-chip" data-prompt-en="Insert 2 new native editable slides after the current slide using the destination theme: one KPI summary grid and one two-column action roadmap based on this deck." data-prompt-zh="基于当前演示文稿内容，在当前页后插入 2 页继承现有母版主题的原生可编辑幻灯片：1 页 KPI 指标卡 + 1 页双栏行动路线图。"><span class="chip-title" data-i18n="chipInsertTitle">Insert themed slides</span><span class="chip-sub" data-i18n="chipInsertSub">Native KPI cards, tables &amp; charts</span></button>
+        </div>
+      </div>
+    </main>
+
+    <button id="scrollBottomBtn" class="scroll-bottom-btn hidden" type="button" data-i18n="jumpBottom">↓ Jump to latest</button>
+
+    <div id="activityBar" class="activity-bar hidden" role="status" aria-live="polite">
+      <span class="activity-spinner" aria-hidden="true"></span>
+      <span id="activityText" class="activity-text">Working...</span>
+      <span id="activityTimer" class="activity-timer">0s</span>
+    </div>
+
+    <div id="permissionDock" class="permission-dock hidden"></div>
+
+    <div id="queueDock" class="queue-dock hidden" aria-live="polite"></div>
+
+    <footer id="composerFooter" class="composer">
+      <div class="composer-meta">
+        <div class="composer-toggles">
+          <label class="attach-toggle"><input id="attachContextCheck" type="checkbox" checked /><span data-i18n="attachContext">Attach active slide context</span></label>
+          <label class="attach-toggle trust-toggle" title="Auto-approve PowerPoint Live MCP tools (shell/file tools still ask)"><input id="trustPptToolsCheck" type="checkbox" /><span data-i18n="trustPptTools">Auto-approve PPT tools</span></label>
+          <label class="attach-toggle turbo-toggle" title="Turbo mode: auto-approve ALL tools &amp; commands"><input id="turboModeCheck" type="checkbox" /><span data-i18n="turboToggle">⚡ Turbo</span></label>
+        </div>
+        <span id="usageMeter" class="usage-meter"></span>
+      </div>
+      <div class="composer-box">
+        <textarea id="promptInput" rows="2" placeholder="Ask Antigravity to inspect, edit, or add slides..."></textarea>
+        <div class="composer-buttons">
+          <button id="stopBtn" class="stop-btn hidden" data-i18n="stop">Stop</button>
+          <button id="sendBtn" class="send-btn" data-i18n="send">Send</button>
+        </div>
+      </div>
+    </footer>
+  </div>
+  <script type="module" src="./taskpane.js"></script>
+</body>
+</html>

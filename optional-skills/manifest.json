@@ -1,0 +1,39 @@
+{
+  "version": "1.0.0",
+  "description": "Optional curated companion skills bundled with PowerPoint Live (mount selectively for Antigravity, Claude Code, Codex, Gemini CLI, Cursor, Windsurf, or OpenCode).",
+  "groups": {
+    "aesthetic": ["design-skill", "motion-craft-studio"],
+    "engineering": ["tudoujie", "post-completion-audit"],
+    "all": ["design-skill", "motion-craft-studio", "tudoujie", "post-completion-audit"]
+  },
+  "skills": [
+    {
+      "id": "design-skill",
+      "category": "aesthetic",
+      "title": "Design Skill (高定光学与排版美学)",
+      "summary": "High-craft optical materials (Snell/Beer-Lambert refraction, liquid glass, porcelain/obsidian/brass palettes), editorial visual hierarchy, 3D scroll worlds, and blind-critic Cook QA.",
+      "recommendedFor": "Luxury / executive PPT redesigns, dark-obsidian & warm-porcelain decks, optical UI craft"
+    },
+    {
+      "id": "motion-craft-studio",
+      "category": "aesthetic",
+      "title": "Motion Craft Studio (零依赖 60fps 光学动效)",
+      "summary": "Zero-dependency WebGL2/Canvas2D optical shaders, jewelry-grade micro-interactions, horological detents, and anti-slop visual prototyping.",
+      "recommendedFor": "Interactive web prototypes, optical demos, high-craft motion visuals"
+    },
+    {
+      "id": "tudoujie",
+      "category": "engineering",
+      "title": "Tudoujie Engineering (土豆姐·极致精简与高性能工程观)",
+      "summary": "Radical LOC minimization, O(1) hot-path optimization, zero over-engineering, and formal property-based verification.",
+      "recommendedFor": "Refactoring, code reviews, performance tuning, lean production engineering"
+    },
+    {
+      "id": "post-completion-audit",
+      "category": "audit",
+      "title": "Post-Completion Audit (独立盲审子 Agent 验收)",
+      "summary": "Spawns an independent blind evaluator subagent after substantive work to inspect primary files, recompute metrics, uncover P0/P1/P2 defects, and issue a SHIP / FIX verdict.",
+      "recommendedFor": "Independent QA review, security/bug verification before delivery"
+    }
+  ]
+}

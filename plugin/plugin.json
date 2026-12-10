@@ -1,0 +1,25 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "powerpoint-live",
+  "displayName": "PowerPoint Live",
+  "version": "1.0.0",
+  "description": "Inspect, edit, and build template-aware slides directly inside an open Microsoft PowerPoint presentation on Windows and macOS.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Inspect the active PowerPoint presentation and audit the selected slide for clarity and layout",
+    "Rewrite the selected slide into crisp executive bullets while keeping the existing master theme",
+    "Insert 3 new editable slides after the current slide summarizing our product architecture using the destination theme"
+  ],
+  "author": {
+    "name": "PowerPoint Live Contributors"
+  },
+  "license": "MIT",
+  "keywords": [
+    "powerpoint",
+    "pptx",
+    "presentations",
+    "slides",
+    "microsoft-365",
+    "office-js"
+  ]
+}

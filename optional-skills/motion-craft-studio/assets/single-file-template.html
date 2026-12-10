@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Motion Craft Studio — Single-File Starter</title>
+  <style>
+    :root {
+      --bg: #f3ede0;
+      --speed: 1;
+    }
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--bg);
+      user-select: none;
+      -webkit-font-smoothing: antialiased;
+    }
+    .stage {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      isolation: isolate;
+      touch-action: none;
+      background: var(--bg);
+      cursor: crosshair;
+    }
+    .stage canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+  </style>
+</head>
+<body>
+  <section class="stage" id="stage">
+    <canvas id="canvas-gl"></canvas>
+    <!-- Optional top crisp HUD layer (Pipeline C): <canvas id="canvas-ui"></canvas> -->
+  </section>
+  <script>
+    (() => {
+      "use strict";
+
+      /* ======================================================================
+         1. Studio Tuning Bridge & Deterministic Clock
+         ====================================================================== */
+      let playbackSpeed = 1.0;
+      let paused = false;
+      const DURATION = 6.0;
+      let phase = 0;
+
+      window.addEventListener("message", (event) => {
+        const d = event.data;
+        if (!d || d.type !== "STUDIO_TUNE") return;
+        if (typeof d.speed === "number" && d.speed > 0) playbackSpeed = d.speed;
+        if (typeof d.paused === "boolean") paused = d.paused;
+        if (typeof d.phase === "number") phase = ((d.phase % 1) + 1) % 1;
+      });
+
+      // Forward showcase ArrowLeft/ArrowRight navigation even when iframe holds focus
+      window.addEventListener("keydown", (e) => {
+        if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+          window.parent?.postMessage({ type: "STUDIO_NAV", delta: e.key === "ArrowRight" ? 1 : -1 }, "*");
+        }
+      });
+
+      const getDPR = () => Math.min(window.devicePixelRatio || 1, 2);
+      const TWO_PI = Math.PI * 2;
+      const SANS_FONT = "'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', sans-serif";
+      const MONO_FONT = "'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace";
+
+      /* ======================================================================
+         2. Math, C2 Easing & Aspect-Locked Layout Primitives
+         ====================================================================== */
+      const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+      const lerp = (a, b, t) => a + (b - a) * t;
+
+      function smootherstep(t) {
+        t = clamp(t, 0, 1);
+        return t * t * t * (t * (t * 6 - 15) + 10);
+      }
+
+      function smootherstepDeriv(t) {
+        t = clamp(t, 0, 1);
+        return 30 * t * t * (t - 1) * (t - 1);
+      }
+
+      function dampFactor(k, dt) {
+        return 1 - Math.exp(-k * Math.min(dt, 0.05));
+      }
+
+      function getLayout(w, h) {
+        const safeW = Math.max(2, w);
+        const safeH = Math.max(2, h);
+        const aspect = safeW / safeH;
+        const portraitBoost = aspect < 1 ? clamp(1.0 + (1.0 - aspect) * 0.48, 1.0, 1.24) : 1.0;
+        const fitW = Math.min(safeW * portraitBoost, safeH * 1.55);
+        const sc = fitW / 640;
+        return { fitW, sc, cx: safeW * 0.5, cy: safeH * 0.5, aspect };
+      }
+
+      function drawTrackedText(ctx, text, cx, cy, trackingPx) {
+        if (!text.length) return;
+        const widths = [];
+        let total = 0;
+        for (let i = 0; i < text.length; i++) {
+          const w = ctx.measureText(text[i]).width;
+          widths.push(w);
+          total += w + (i < text.length - 1 ? trackingPx : 0);
+        }
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        let x = cx - total * 0.5;
+        for (let i = 0; i < text.length; i++) {
+          ctx.fillText(text[i], x, cy);
+          x += widths[i] + trackingPx;
+        }
+      }
+
+      /* ======================================================================
+         3. WebGL2 (#version 300 es) Zero-VBO Helpers
+         ====================================================================== */
+      const FULLSCREEN_VS = `#version 300 es
+        const vec2 POS[3] = vec2[3](
+          vec2(-1.0, -1.0),
+          vec2( 3.0, -1.0),
+          vec2(-1.0,  3.0)
+        );
+        out vec2 v_uv;
+        void main() {
+          vec2 p = POS[gl_VertexID];
+          v_uv = p * 0.5 + 0.5;
+          gl_Position = vec4(p, 0.0, 1.0);
+        }
+      `;
+
+      function createShader(gl, type, src) {
+        const s = gl.createShader(type);
+        gl.shaderSource(s, src);
+        gl.compileShader(s);
+        if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+          console.error("WebGL2 Shader Error:", gl.getShaderInfoLog(s));
+          gl.deleteShader(s);
+          return null;
+        }
+        return s;
+      }
+
+      function createProgram(gl, vsSrc, fsSrc) {
+        const vs = createShader(gl, gl.VERTEX_SHADER, vsSrc);
+        const fs = createShader(gl, gl.FRAGMENT_SHADER, fsSrc);
+        if (!vs || !fs) return null;
+        const p = gl.createProgram();
+        gl.attachShader(p, vs);
+        gl.attachShader(p, fs);
+        gl.linkProgram(p);
+        gl.deleteShader(vs);
+        gl.deleteShader(fs);
+        if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+          console.error("WebGL2 Link Error:", gl.getProgramInfoLog(p));
+          gl.deleteProgram(p);
+          return null;
+        }
+        return p;
+      }
+
+      function uploadStaticTexture(gl, sourceCanvas, oldTex) {
+        if (oldTex) gl.deleteTexture(oldTex);
+        const tex = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, sourceCanvas);
+        return tex;
+      }
+
+      /* ======================================================================
+         4. Piece Implementation (Replace with your material & physics)
+         ====================================================================== */
+      function createPiece() {
+        const stage = document.getElementById("stage");
+        const canvas = document.getElementById("canvas-gl");
+        const gl = canvas.getContext("webgl2", {
+          antialias: true,
+          alpha: false,
+          preserveDrawingBuffer: true
+        });
+
+        let width = 2, height = 2;
+        let layout = getLayout(width, height);
+        let pointerActive = false;
+        let ptrX = 0.5, ptrY = 0.5;
+        let curX = 0.5, curY = 0.5;
+        let interactBlend = 0;
+
+        const fsSrc = `#version 300 es
+          precision highp float;
+          in vec2 v_uv;
+          out vec4 outColor;
+          uniform vec2 u_res;
+          uniform vec2 u_ptr;
+          uniform float u_phase;
+          uniform float u_scale;
+
+          void main() {
+            vec2 px = v_uv * u_res;
+            vec2 p = (px - u_ptr * u_res) / (180.0 * u_scale);
+            float d = length(p);
+            float ring = exp(-pow((d - (0.55 + 0.08 * sin(u_phase * 6.2831853))) * 8.0, 2.0));
+            vec3 ground = vec3(0.953, 0.929, 0.878);
+            vec3 ink = vec3(0.090, 0.086, 0.078);
+            vec3 accent = vec3(0.784, 0.243, 0.169);
+            vec3 col = mix(ground, ink, smoothstep(0.62, 0.58, d) * 0.10);
+            col = mix(col, accent, ring * 0.85);
+            outColor = vec4(col, 1.0);
+          }
+        `;
+
+        const program = gl ? createProgram(gl, FULLSCREEN_VS, fsSrc) : null;
+        const vao = gl ? gl.createVertexArray() : null;
+        const uRes = program ? gl.getUniformLocation(program, "u_res") : null;
+        const uPtr = program ? gl.getUniformLocation(program, "u_ptr") : null;
+        const uPhase = program ? gl.getUniformLocation(program, "u_phase") : null;
+        const uScale = program ? gl.getUniformLocation(program, "u_scale") : null;
+
+        function resize(targetW, targetH) {
+          const rect = stage.getBoundingClientRect();
+          const dpr = getDPR();
+          width = Math.max(2, Math.round(targetW || rect.width * dpr));
+          height = Math.max(2, Math.round(targetH || rect.height * dpr));
+          canvas.width = width;
+          canvas.height = height;
+          layout = getLayout(width, height);
+          if (gl) gl.viewport(0, 0, width, height);
+        }
+
+        new ResizeObserver(() => resize()).observe(stage);
+        resize();
+
+        function updatePointer(e) {
+          const rect = stage.getBoundingClientRect();
+          if (rect.width <= 0 || rect.height <= 0) return;
+          ptrX = clamp((e.clientX - rect.left) / rect.width, 0.05, 0.95);
+          ptrY = clamp(1.0 - (e.clientY - rect.top) / rect.height, 0.05, 0.95);
+        }
+
+        stage.addEventListener("pointerenter", (e) => { pointerActive = true; updatePointer(e); });
+        stage.addEventListener("pointermove", (e) => { pointerActive = true; updatePointer(e); });
+        stage.addEventListener("pointerdown", (e) => { pointerActive = true; updatePointer(e); });
+        stage.addEventListener("pointerleave", () => { pointerActive = false; });
+
+        function renderAt(p, dt, deterministic = false) {
+          const a = p * TWO_PI;
+          const autoX = 0.5 + 0.12 * Math.cos(a);
+          const autoY = 0.5 + 0.08 * Math.sin(a * 2.0);
+
+          if (deterministic) {
+            curX = autoX;
+            curY = autoY;
+          } else {
+            interactBlend = lerp(interactBlend, pointerActive ? 1 : 0, dampFactor(7.5, dt));
+            curX = lerp(curX, lerp(autoX, ptrX, interactBlend), dampFactor(13.0, dt));
+            curY = lerp(curY, lerp(autoY, ptrY, interactBlend), dampFactor(13.0, dt));
+          }
+
+          if (gl && program) {
+            gl.useProgram(program);
+            gl.bindVertexArray(vao);
+            gl.uniform2f(uRes, width, height);
+            gl.uniform2f(uPtr, curX, curY);
+            gl.uniform1f(uPhase, p);
+            gl.uniform1f(uScale, layout.sc);
+            gl.drawArrays(gl.TRIANGLES, 0, 3);
+          }
+        }
+
+        return { canvas, resize, renderAt, rebuildTexture: null };
+      }
+
+      const instance = createPiece();
+      window.__STUDIO_RENDER_AT__ = (p) => {
+        paused = true;
+        phase = ((p % 1) + 1) % 1;
+        instance.renderAt(phase, 1 / 60, true);
+      };
+
+      if (document.fonts && document.fonts.ready) {
+        document.fonts.ready.then(() => {
+          if (instance.rebuildTexture) instance.rebuildTexture();
+        });
+      }
+
+      let lastMs = performance.now();
+      function tick(now) {
+        const dt = Math.min(0.05, Math.max(0.001, (now - lastMs) * 0.001));
+        lastMs = now;
+        if (!paused) {
+          phase = (phase + (dt * playbackSpeed) / DURATION) % 1;
+        }
+        instance.renderAt(phase, dt, false);
+        requestAnimationFrame(tick);
+      }
+      requestAnimationFrame(tick);
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,32 @@
+{
+  "name": "powerpoint-live-workspace",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Cross-platform PowerPoint sidebar add-in and Google Antigravity plugin (Windows Microsoft 365 & macOS).",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node scripts/cli.mjs start",
+    "setup": "node scripts/cli.mjs setup",
+    "sideload": "node scripts/cli.mjs sideload install",
+    "sideload:remove": "node scripts/cli.mjs sideload uninstall",
+    "register": "node scripts/cli.mjs register",
+    "skills": "node scripts/cli.mjs skills",
+    "icons": "node scripts/cli.mjs icons",
+    "dist": "node scripts/cli.mjs dist",
+    "validate:plugin": "agy plugin validate --strict ./plugin",
+    "validate:manifest": "npx office-addin-manifest validate ./addin/manifest.xml",
+    "validate": "node scripts/cli.mjs validate",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "pptxgenjs": "^4.0.1",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "office-addin-dev-certs": "^1.13.4",
+    "office-addin-manifest": "^2.1.3"
+  }
+}
