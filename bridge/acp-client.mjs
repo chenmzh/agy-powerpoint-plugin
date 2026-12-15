@@ -78,6 +78,8 @@ export class AgyAcpClient extends EventEmitter {
     this.preferredAgent = options.agent === undefined ? "slide-coauthor" : options.agent;
     this.sandbox = Boolean(options.sandbox);
     this.extraArgs = Array.isArray(options.extraArgs) ? options.extraArgs : [];
+    this.extraEnv = options.env && typeof options.env === "object" ? { ...options.env } : {};
+    this.attachSessionMcp = options.attachSessionMcp ?? null;
     this.backendOptions = { backend: options.backend, acpCommand: options.acpCommand, acpArgs: options.acpArgs };
     this.backendSpec = resolveBackendSpec(this.backendOptions);
 
@@ -86,13 +88,17 @@ export class AgyAcpClient extends EventEmitter {
     this.nextId = 1;
     this.pending = new Map();
     this.permRpcIds = new Map();
+    this.pendingPermPayloads = new Map();
     this.session = createSessionModel();
     this.agentInfo = null;
+    this.promptCapabilities = { image: true };
     this.authMethods = [];
     this.activeAgent = null;
     this.lastError = null;
     this._startPromise = null;
+    this._newSessionPromise = null;
     this._lastConfigSig = "";
+    this._lifeGen = 0;
   }
 
   get initialized() { return this.session.initialized; }
@@ -106,6 +112,7 @@ export class AgyAcpClient extends EventEmitter {
       running: this.isMcpOnly ? false : Boolean(this.proc && !this.proc.killed),
       initialized: this.session.initialized,
       agentInfo: this.agentInfo,
+      promptCapabilities: this.promptCapabilities,
       activeAgent: this.activeAgent,
       sessionId: this.session.sessionId,
       configOptions: this.session.configOptions,
@@ -131,14 +138,20 @@ export class AgyAcpClient extends EventEmitter {
     }
   }
 
+  getPendingPermissions() {
+    return [...this.pendingPermPayloads.values()];
+  }
+
   async _doStart() {
+    const gen = ++this._lifeGen;
     this.backendSpec = resolveBackendSpec(this.backendOptions);
     if (this.isMcpOnly) {
       this.lastError = null;
       this.emit("session_ready", this.getStatus());
       return this.getStatus();
     }
-    await this.stop();
+    await this._stopInternal();
+    if (gen !== this._lifeGen) throw new Error("ACP startup superseded.");
     this.lastError = null;
 
     const args = [...this.backendSpec.args];
@@ -155,8 +168,13 @@ export class AgyAcpClient extends EventEmitter {
       cwd: this.cwd,
       stdio: ["pipe", "pipe", "pipe"],
       shell: this.backendSpec.shell,
-      env: { ...process.env },
+      env: { ...process.env, ...this.extraEnv },
     });
+    if (gen !== this._lifeGen) {
+      try { child.stdin.end(); } catch {}
+      try { child.kill("SIGTERM"); } catch {}
+      throw new Error("ACP startup superseded.");
+    }
     this.proc = child;
 
     child.on("error", (err) => {
@@ -169,6 +187,8 @@ export class AgyAcpClient extends EventEmitter {
       if (this.proc !== child) return; // Ignore delayed exit of a superseded child process
       const wasReady = this.session.initialized;
       this._apply({ type: "reset" });
+      this.permRpcIds.clear();
+      this.pendingPermPayloads.clear();
       this.proc = null;
       this.rl = null;
       this._rejectAllPending(new Error(`ACP server exited (code=${code}, signal=${signal})`));
@@ -187,34 +207,80 @@ export class AgyAcpClient extends EventEmitter {
       try { this._handleMessage(JSON.parse(line)); } catch {}
     });
 
-    const init = await this.request("initialize", {
-      protocolVersion: 1,
-      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-      clientInfo: { name: "PowerPoint Live", version: PLUGIN_VERSION },
-    });
-    if (this.proc !== child) throw new Error("ACP startup superseded.");
-    this.agentInfo = init.agentInfo || { name: this.backendSpec.label, version: "unknown" };
-    this.authMethods = init.authMethods || [];
-    this._apply({ type: "init" });
-    return this.newSession();
+    try {
+      const init = await this.request("initialize", {
+        protocolVersion: 1,
+        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+        clientInfo: { name: "PowerPoint Live", version: PLUGIN_VERSION },
+      });
+      if (gen !== this._lifeGen || this.proc !== child) throw new Error("ACP startup superseded.");
+      this.agentInfo = init.agentInfo || { name: this.backendSpec.label, version: "unknown" };
+      this.promptCapabilities = init.agentCapabilities?.promptCapabilities || { image: true };
+      this.authMethods = init.authMethods || [];
+      this._apply({ type: "init" });
+      const status = await this.newSession();
+      if (gen !== this._lifeGen || this.proc !== child) throw new Error("ACP startup superseded.");
+      return status;
+    } catch (err) {
+      if (this.proc === child) await this._stopInternal();
+      else {
+        try { rl.close(); } catch {}
+        try { child.stdin.end(); } catch {}
+        try { child.kill("SIGTERM"); } catch {}
+      }
+      throw err;
+    }
   }
 
   async newSession(cwd = this.cwd) {
     if (this.isMcpOnly) return this.getStatus();
     if (!this.session.initialized) throw new Error("ACP client is not initialized.");
-    if (this.session.activeTurn) this.cancelTurn();
-    this.cwd = cwd;
-    // External non-`agy` ACP agents don't load `~/.gemini/config/plugins/powerpoint-live`,
-    // so pass our portable stdio MCP server directly via ACP `mcpServers`.
-    const mcpServers =
-      this.backendSpec.mode === "acp"
-        ? [{ name: "powerpoint-live", command: process.execPath, args: [MCP_SERVER_PATH], env: [] }]
+    const run = (async () => {
+      if (this.session.activeTurn) {
+        const supersededEpoch = this.session.turnEpoch;
+        this.cancelTurn();
+        this._apply({ type: "end_turn", epoch: supersededEpoch });
+      }
+      // Immediately invalidate previous sessionId so delayed S1 updates are dropped and no prompt lands on dying S1
+      this.session = {
+        ...this.session,
+        sessionId: null,
+        activeTurn: false,
+        activeTurnEpoch: null,
+        turnEpoch: this.session.turnEpoch + 1,
+      };
+      this.cwd = cwd;
+      // Attach session-scoped stdio MCP server with deterministic worker env (PPT_LIVE_CLIENT_ID / WORKER_ID / LOCK_SLIDE_ID)
+      // for external ACP agents and for per-deck / per-slide isolated sidebar workers.
+      const shouldAttachMcp =
+        this.backendSpec.mode === "acp" ||
+        this.attachSessionMcp === true ||
+        Boolean(this.extraEnv.PPT_LIVE_CLIENT_ID);
+      const mcpEnvMap = { ...this.extraEnv };
+      if (process.env.POWERPOINT_LIVE_STATE_FILE && !mcpEnvMap.POWERPOINT_LIVE_STATE_FILE) {
+        mcpEnvMap.POWERPOINT_LIVE_STATE_FILE = process.env.POWERPOINT_LIVE_STATE_FILE;
+      }
+      if (process.env.POWERPOINT_LIVE_DATA_DIR && !mcpEnvMap.POWERPOINT_LIVE_DATA_DIR) {
+        mcpEnvMap.POWERPOINT_LIVE_DATA_DIR = process.env.POWERPOINT_LIVE_DATA_DIR;
+      }
+      const mcpEnvPairs = Object.entries(mcpEnvMap)
+        .filter(([, v]) => v !== undefined && v !== null && String(v) !== "")
+        .map(([name, value]) => ({ name, value: String(value) }));
+      const mcpServers = shouldAttachMcp
+        ? [{ name: "powerpoint-live", command: process.execPath, args: [MCP_SERVER_PATH], env: mcpEnvPairs }]
         : [];
-    const res = await this.request("session/new", { cwd, mcpServers });
-    const out = this._apply({ type: "new_session", sessionId: res.sessionId, configOptions: res.configOptions || [] });
-    this._cancelPermissions(out.cancelledPermissions);
-    this.emit("session_ready", this.getStatus());
-    return this.getStatus();
+      const res = await this.request("session/new", { cwd, mcpServers });
+      const out = this._apply({ type: "new_session", sessionId: res.sessionId, configOptions: res.configOptions || [] });
+      this._cancelPermissions(out.cancelledPermissions);
+      this.emit("session_ready", this.getStatus());
+      return this.getStatus();
+    })();
+    this._newSessionPromise = run;
+    try {
+      return await run;
+    } finally {
+      if (this._newSessionPromise === run) this._newSessionPromise = null;
+    }
   }
 
   _emitConfigIfChanged() {
@@ -239,12 +305,18 @@ export class AgyAcpClient extends EventEmitter {
     if (this.isMcpOnly) {
       throw new Error("Running in Universal MCP Bridge mode. Connect Claude Code, Codex, Cursor, Gemini CLI, or Antigravity to the `powerpoint-live` MCP server.");
     }
+    if (this._newSessionPromise) {
+      await this._newSessionPromise.catch(() => {});
+    }
     if (!this.session.initialized || !this.session.sessionId) await this.start();
     const startRes = this._apply({ type: "start_turn" });
     if (!startRes.accept) throw new Error("Another turn is already in progress.");
     const { epoch } = startRes;
     const sid = this.session.sessionId;
-    const prompt = Array.isArray(contentBlocks) ? contentBlocks : [{ type: "text", text: String(contentBlocks) }];
+    let prompt = Array.isArray(contentBlocks) ? contentBlocks : [{ type: "text", text: String(contentBlocks) }];
+    if (this.promptCapabilities?.image === false) {
+      prompt = prompt.filter((b) => b?.type !== "image");
+    }
 
     this.emit("turn_start", { sessionId: sid });
     try {
@@ -254,7 +326,10 @@ export class AgyAcpClient extends EventEmitter {
     } catch (err) {
       if (this._apply({ type: "end_turn", epoch }).accept) {
         this.lastError = err.message;
+        err._turnErrorEmitted = true;
         this.emit("turn_error", { sessionId: sid, code: err.code || "PROMPT_ERROR", message: err.message });
+      } else {
+        err._staleTurn = true;
       }
       throw err;
     }
@@ -271,6 +346,7 @@ export class AgyAcpClient extends EventEmitter {
     const rpcId = this.permRpcIds.get(id);
     if (rpcId === undefined) return false;
     this.permRpcIds.delete(id);
+    this.pendingPermPayloads.delete(id);
     this._apply({ type: "resolve_permission", requestId: id });
     const outcome = optionId && optionId !== "cancelled" ? { outcome: "selected", optionId } : { outcome: "cancelled" };
     this._write({ jsonrpc: "2.0", id: rpcId, result: { outcome } });
@@ -289,8 +365,15 @@ export class AgyAcpClient extends EventEmitter {
   }
 
   async stop() {
+    this._lifeGen++;
+    await this._stopInternal();
+  }
+
+  async _stopInternal() {
     const out = this._apply({ type: "reset" });
     this._cancelPermissions(out.cancelledPermissions);
+    this.permRpcIds.clear();
+    this.pendingPermPayloads.clear();
     this._rejectAllPending(new Error("ACP client stopped."));
     this.rl?.close();
     this.rl = null;
@@ -314,10 +397,15 @@ export class AgyAcpClient extends EventEmitter {
 
   _cancelPermissions(ids = []) {
     for (const id of ids) {
-      const rpcId = this.permRpcIds.get(id);
+      const key = String(id);
+      this.pendingPermPayloads.delete(key);
+      const rpcId = this.permRpcIds.get(key);
       if (rpcId !== undefined) {
-        this.permRpcIds.delete(id);
-        this._write({ jsonrpc: "2.0", id: rpcId, result: { outcome: { outcome: "cancelled" } } });
+        this.permRpcIds.delete(key);
+        this._apply({ type: "resolve_permission", requestId: key });
+        const outcome = { outcome: "cancelled" };
+        this._write({ jsonrpc: "2.0", id: rpcId, result: { outcome } });
+        this.emit("permission_resolved", { requestId: key, outcome });
       }
     }
   }
@@ -345,7 +433,9 @@ export class AgyAcpClient extends EventEmitter {
           return;
         }
         this.permRpcIds.set(requestId, msg.id);
-        this.emit("permission_request", { requestId, sessionId: sid, toolCall: msg.params?.toolCall || {}, options: msg.params?.options || [] });
+        const permPayload = { requestId, sessionId: sid, toolCall: msg.params?.toolCall || {}, options: msg.params?.options || [] };
+        this.pendingPermPayloads.set(requestId, permPayload);
+        this.emit("permission_request", permPayload);
         return;
       }
       this._write({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: `Unsupported: ${msg.method}` } });

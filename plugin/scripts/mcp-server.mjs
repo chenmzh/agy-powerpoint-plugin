@@ -24,7 +24,15 @@ const tool = (name, action, description, properties = {}, required = [], hints =
     name,
     description,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false, ...hints },
-    inputSchema: { type: "object", properties, ...(required.length ? { required } : {}), additionalProperties: false },
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...properties,
+        clientId: S("Optional target presentation clientId when multiple PowerPoint decks are open (see ppt_get_status.connectedDecks)."),
+      },
+      ...(required.length ? { required } : {}),
+      additionalProperties: false,
+    },
   },
 });
 
@@ -319,7 +327,7 @@ function loadBridgeState(forceReload = false) {
   return data;
 }
 
-function sendRpcOnce(state, body) {
+function sendRpcOnce(state, body, extraHeaders = {}) {
   return new Promise((resolve, reject) => {
     const req = http.request(
       {
@@ -328,7 +336,12 @@ function sendRpcOnce(state, body) {
         port: state.port,
         path: state.pathname,
         method: "POST",
-        headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body), Authorization: `Bearer ${state.token}` },
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": Buffer.byteLength(body),
+          Authorization: `Bearer ${state.token}`,
+          ...extraHeaders,
+        },
         timeout: 90000,
       },
       (res) => {
@@ -352,17 +365,37 @@ function sendRpcOnce(state, body) {
   });
 }
 
-async function postControlRpc(action, params) {
-  const body = JSON.stringify({ action, params });
+async function postControlRpc(action, rawParams = {}) {
+  const params = rawParams && typeof rawParams === "object" ? { ...rawParams } : {};
+  const explicitClientId = typeof params.clientId === "string" && params.clientId.trim() ? params.clientId.trim() : null;
+  if ("clientId" in params) delete params.clientId;
+  const pinnedClientId = (process.env.PPT_LIVE_CLIENT_ID || "").trim() || null;
+  if (pinnedClientId && explicitClientId && explicitClientId !== pinnedClientId) {
+    throw new Error(`This PowerPoint session is pinned to clientId "${pinnedClientId}"; refusing cross-deck access to "${explicitClientId}".`);
+  }
+  const clientId = pinnedClientId || explicitClientId || null;
+  const workerId = (process.env.PPT_LIVE_WORKER_ID || "").trim() || null;
+  const lockSlideId = (process.env.PPT_LIVE_LOCK_SLIDE_ID || "").trim() || null;
+  const meta = {
+    ...(clientId ? { clientId } : {}),
+    ...(workerId ? { workerId } : {}),
+    ...(lockSlideId ? { lockSlideId } : {}),
+  };
+  const extraHeaders = {
+    ...(clientId ? { "X-PPT-Client-Id": clientId } : {}),
+    ...(workerId ? { "X-PPT-Worker-Id": workerId } : {}),
+    ...(lockSlideId ? { "X-PPT-Lock-Slide-Id": lockSlideId } : {}),
+  };
+  const body = JSON.stringify(Object.keys(meta).length ? { action, params, meta } : { action, params });
   let state = loadBridgeState(false);
   try {
-    return await sendRpcOnce(state, body);
+    return await sendRpcOnce(state, body, extraHeaders);
   } catch (err) {
     // Bridge may have restarted on a new port/token; reload bridge.json and retry once.
     if (err.statusCode === 401 || err.code === "ECONNREFUSED" || err.code === "ECONNRESET") {
       cachedState = null;
       state = loadBridgeState(true);
-      return sendRpcOnce(state, body);
+      return sendRpcOnce(state, body, extraHeaders);
     }
     // Preserve clean Bridge/Office error messages when Bridge was actually reached (HTTP 4xx/5xx)
     if (err.statusCode) throw err;

@@ -1042,18 +1042,25 @@ const ACTIONS = {
     }),
 };
 
+let officeRunChain = Promise.resolve();
+function enqueueOfficeRun(fn) {
+  const next = officeRunChain.then(fn, fn);
+  officeRunChain = next.catch(() => {});
+  return next;
+}
+
 export async function executeOfficeAction(action, params = {}) {
   if (!isPowerPointHosted()) throw new Error("Not running inside Microsoft PowerPoint (browser preview mode).");
   const fn = ACTIONS[action];
   if (!fn) throw new Error(`Unknown Office action: ${action}`);
-  return fn(params);
+  return enqueueOfficeRun(() => fn(params));
 }
 
 /** Single-`PowerPoint.run` O(1) batched context fetch (active slide detail + current selection + slide outline). */
 export async function getQuickActiveContext() {
   if (!isPowerPointHosted()) return null;
   try {
-    return await window.PowerPoint.run(async (ctx) => {
+    return await enqueueOfficeRun(() => window.PowerPoint.run(async (ctx) => {
       const { slides, selectedIds } = await loadSlidesAndSelection(ctx);
       if (!slides.length) return { slideCount: 0, selectedSlideIds: [], selectedShapes: [], selectedText: null, activeSlide: null, slideTitles: [] };
       const active = pickTargetSlide(slides, selectedIds);
@@ -1068,7 +1075,7 @@ export async function getQuickActiveContext() {
         activeSlide: { slideId: active.slideId, slideIndex: active.slideIndex, totalSlides: slides.length, shapeCount: shapes.length, shapes },
         slideTitles: summarizeSlides(slides, selectedIds, bySlide, 120).map(({ slideIndex, slideId, title, tableCount }) => ({ slideIndex, slideId, title, ...(tableCount ? { tableCount } : {}) })),
       };
-    });
+    }));
   } catch {
     return null;
   }

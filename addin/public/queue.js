@@ -9,10 +9,11 @@ export function createPromptQueue() {
   let steerPending = null;
 
   return {
-    enqueue(text) {
+    enqueue(text, images = []) {
       const clean = String(text || "").trim();
-      if (!clean) return null;
-      const item = { id: `q_${seq++}`, text: clean, createdAt: Date.now() };
+      const imgs = Array.isArray(images) ? images.filter((x) => x && typeof x === "object").map((x) => ({ ...x })) : [];
+      if (!clean && !imgs.length) return null;
+      const item = { id: `q_${seq++}`, text: clean, images: imgs, createdAt: Date.now() };
       items.push(item);
       return item;
     },
@@ -28,17 +29,18 @@ export function createPromptQueue() {
       return items.splice(idx, 1)[0];
     },
 
-    recall(id, currentDraft = "") {
+    recall(id, currentDraft = "", currentImages = []) {
       const item = this.remove(id);
       if (!item) return null;
       const draft = String(currentDraft || "").trim();
-      const nextDraft = draft ? `${item.text}\n${draft}` : item.text;
-      return { item, nextDraft };
+      const nextDraft = item.text && draft ? `${item.text}\n${draft}` : (item.text || draft);
+      const nextImages = [...(item.images || []), ...(Array.isArray(currentImages) ? currentImages : [])];
+      return { item, nextDraft, nextImages };
     },
 
-    recallLast(currentDraft = "") {
+    recallLast(currentDraft = "", currentImages = []) {
       if (!items.length) return null;
-      return this.recall(items[items.length - 1].id, currentDraft);
+      return this.recall(items[items.length - 1].id, currentDraft, currentImages);
     },
 
     requestImmediate(id) {
@@ -70,8 +72,8 @@ export function createPromptQueue() {
 
     snapshot() {
       return {
-        items: items.map((x) => ({ ...x })),
-        steerPending: steerPending ? { ...steerPending } : null,
+        items: items.map((x) => ({ ...x, images: (x.images || []).map((i) => ({ ...i })) })),
+        steerPending: steerPending ? { ...steerPending, images: (steerPending.images || []).map((i) => ({ ...i })) } : null,
       };
     },
   };

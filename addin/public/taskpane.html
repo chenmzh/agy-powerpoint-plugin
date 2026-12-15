@@ -32,11 +32,44 @@
     <div class="deck-banner">
       <span id="deckBadge" class="deck-badge">Waiting for PowerPoint...</span>
       <div class="deck-actions">
-        <button id="refreshContextBtn" class="link-btn" data-i18n="refresh">Refresh</button>
-        <button id="newSessionBtn" class="icon-btn" title="New conversation / 新对话">＋</button>
-        <button id="langToggle" class="icon-btn" title="Switch language / 切换语言">中/EN</button>
+        <button id="modsBtn" class="pill-btn" type="button" title="Toggle Skill Mods / 启用或禁用技能">🧩 <span id="modsCount">0</span></button>
+        <button id="parallelBtn" class="pill-btn" type="button" title="Parallel slide comments / 多页并行修改"><span data-i18n="parallelBtn">🧵 Parallel</span><span id="parallelCount" class="pill-badge hidden">0</span></button>
+        <button id="refreshContextBtn" class="link-btn" type="button" data-i18n="refresh">Refresh</button>
+        <button id="newSessionBtn" class="icon-btn" type="button" title="New conversation / 新对话">＋</button>
+        <button id="langToggle" class="icon-btn" type="button" title="Switch language / 切换语言">中/EN</button>
       </div>
     </div>
+
+    <section id="modsDrawer" class="drawer hidden" aria-label="Skill Mods">
+      <div class="drawer-head">
+        <span class="drawer-title" data-i18n="modsTitle">🧩 Skill Mods (Auto-triggered)</span>
+        <div class="drawer-actions">
+          <button id="modsAllOnBtn" class="link-btn" type="button" data-i18n="modsAllOn">All On</button>
+          <button id="modsAllOffBtn" class="link-btn" type="button" data-i18n="modsAllOff">All Off</button>
+          <button id="modsCloseBtn" class="icon-btn drawer-close" type="button">×</button>
+        </div>
+      </div>
+      <div class="drawer-sub" data-i18n="modsHint">Zero manual install. Toggle mods on/off like game mods — enabled skills trigger automatically in chat.</div>
+      <div id="modsList" class="mods-list"></div>
+    </section>
+
+    <section id="parallelDrawer" class="drawer hidden" aria-label="Parallel Slide Comments">
+      <div class="drawer-head">
+        <span class="drawer-title" data-i18n="parallelTitle">🧵 Parallel Slide Workers</span>
+        <div class="drawer-actions">
+          <button id="parallelReloadBtn" class="link-btn" type="button" data-i18n="refresh">Refresh</button>
+          <button id="parallelCloseBtn" class="icon-btn drawer-close" type="button">×</button>
+        </div>
+      </div>
+      <div class="drawer-sub" data-i18n="parallelHint">Leave comments on different slides — each slide spawns its own isolated Antigravity worker in parallel.</div>
+      <div id="parallelList" class="parallel-list"></div>
+      <div class="drawer-foot">
+        <span id="parallelDraftInfo" class="drawer-foot-info"></span>
+        <button id="parallelLaunchBtn" class="send-btn" type="button" disabled data-i18n="parallelLaunch">⚡ Launch Parallel</button>
+      </div>
+    </section>
+
+    <div id="threadBar" class="thread-bar hidden" role="tablist"></div>
 
     <div id="alertBanner" class="alert-banner hidden">
       <div id="alertMessage" class="alert-message"></div>
@@ -76,11 +109,18 @@
         </div>
         <span id="usageMeter" class="usage-meter"></span>
       </div>
-      <div class="composer-box">
+      <div id="composerBox" class="composer-box">
+        <div id="attachmentPreview" class="attachment-preview hidden"></div>
         <textarea id="promptInput" rows="2" placeholder="Ask Antigravity to inspect, edit, or add slides..."></textarea>
+        <input id="imageFileInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/*" multiple class="hidden" />
         <div class="composer-buttons">
-          <button id="stopBtn" class="stop-btn hidden" data-i18n="stop">Stop</button>
-          <button id="sendBtn" class="send-btn" data-i18n="send">Send</button>
+          <div class="composer-left-actions">
+            <button id="attachImageBtn" class="icon-btn img-btn" type="button" title="Attach, paste (Ctrl/Cmd+V), or drop images">🖼️ <span data-i18n="addImage">Image</span></button>
+          </div>
+          <div class="composer-right-actions">
+            <button id="stopBtn" class="stop-btn hidden" data-i18n="stop">Stop</button>
+            <button id="sendBtn" class="send-btn" data-i18n="send">Send</button>
+          </div>
         </div>
       </div>
     </footer>

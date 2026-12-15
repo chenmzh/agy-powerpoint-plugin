@@ -15,11 +15,14 @@ import {
   boxesOverlap,
   computeSlideLayout,
   createSessionModel,
+  enforceSlideLock,
   isAllowedOrigin,
   resolveSafeStaticPath,
   safeTokenEqual,
   transitionSession,
+  validateAttachedImages,
 } from "../bridge/core.mjs";
+import { buildSkillModsPromptBlock, detectTriggeredSkillMods, loadSkillModsCatalog, resolveActiveSkillMods } from "../bridge/skills-mods.mjs";
 import { PowerPointLiveBridge } from "../bridge/server.mjs";
 import {
   buildSpawnSpec,
@@ -1835,4 +1838,773 @@ test("Property Q: Scoped PowerPoint MCP auto-approval matches all 23 ppt_* tools
   assert.equal(shouldAutoApprovePermission(pptCall, { trustPptTools: false, turboMode: true }), true);
   assert.equal(shouldAutoApprovePermission(shellCall, { trustPptTools: false, turboMode: true }), true);
   assert.equal(shouldAutoApprovePermission(otherMcp, { trustPptTools: false, turboMode: true }), true);
+});
+
+test("Property R: Zero-setup conversational Skill Mods catalog, toggle ON/OFF isolation, and deterministic trigger injection", () => {
+  const catalog = loadSkillModsCatalog();
+  assert.deepEqual(
+    catalog.map((m) => m.id).sort(),
+    ["design-skill", "motion-craft-studio", "post-completion-audit", "tudoujie"]
+  );
+  for (const mod of catalog) {
+    assert.ok(fs.existsSync(mod.skillPath), `Expected SKILL.md to exist at ${mod.skillPath}`);
+  }
+
+  // 1. Default (enabledIds=null): all 4 enabled for zero-setup conversational triggering
+  const def = resolveActiveSkillMods(catalog, null);
+  assert.equal(def.enabled.length, 4);
+  assert.equal(def.disabled.length, 0);
+
+  // 2. User says "使用设计skill优化这一页" -> deterministically triggers design-skill with PPT adaptation & SKILL.md path
+  const trig = detectTriggeredSkillMods("请帮我使用设计skill优化这一页", def.enabled);
+  assert.deepEqual(trig.map((m) => m.id), ["design-skill"]);
+  const blockOn = buildSkillModsPromptBlock("请帮我使用设计skill优化这一页", catalog, ["design-skill", "tudoujie"]);
+  assert.match(blockOn, /TRIGGERED IN THIS MESSAGE/);
+  assert.match(blockOn, /\*\*design-skill\*\*/);
+  assert.match(blockOn, /PowerPoint adaptation:/);
+  assert.match(blockOn, /Disabled Skill Mods.*motion-craft-studio.*post-completion-audit/);
+
+  // 3. Toggling design-skill OFF completely blocks triggering even if user mentions "设计skill"
+  const blockOff = buildSkillModsPromptBlock("使用设计skill", catalog, ["tudoujie"]);
+  assert.doesNotMatch(blockOff, /TRIGGERED IN THIS MESSAGE/);
+  assert.doesNotMatch(blockOff, /\*\*design-skill\*\*/);
+  assert.match(blockOff, /Disabled Skill Mods.*design-skill/);
+
+  // 4. All OFF (`[]`) disables every mod cleanly
+  const blockNone = buildSkillModsPromptBlock("使用设计skill和土豆姐skill", catalog, []);
+  assert.match(blockNone, /All optional Skill Mods are currently DISABLED/);
+  assert.doesNotMatch(blockNone, /TRIGGERED IN THIS MESSAGE/);
+});
+
+test("Property S: Multi-Deck concurrent sessions isolate ACP streams, route /rpc strictly by clientId, and reject disconnected deck targets", async () => {
+  const { EventEmitter } = await import("node:events");
+  const pki = generateLocalPkiPem(365);
+  const spawnedAcps = [];
+
+  const acpFactory = (opts) => {
+    const ev = new EventEmitter();
+    ev.env = opts.env || {};
+    ev.isMcpOnly = false;
+    ev.initialized = false;
+    ev.prompts = [];
+    ev.stopped = false;
+    ev.backendSpec = { mode: "agy", label: "MockACP" };
+    ev.getStatus = () => ({ backendMode: "agy", backendLabel: "MockACP", initialized: ev.initialized, activeTurn: false, configOptions: [] });
+    ev.start = async () => { ev.initialized = true; ev.emit("session_ready", ev.getStatus()); return ev.getStatus(); };
+    ev.stop = async () => { ev.stopped = true; };
+    ev.prompt = async (blocks) => {
+      ev.prompts.push(blocks[0]?.text || "");
+      ev.emit("turn_start", { sessionId: "s" });
+      ev.emit("message_delta", { sessionId: "s", text: `Reply from ${ev.env.PPT_LIVE_CLIENT_ID}` });
+      ev.emit("turn_end", { sessionId: "s" });
+    };
+    ev.cancelTurn = () => {};
+    ev.setConfigOption = async () => [];
+    ev.respondPermission = () => true;
+    spawnedAcps.push(ev);
+    return ev;
+  };
+
+  const bridge = new PowerPointLiveBridge({ httpsPort: 0, controlPort: 0, tls: pki, autoStartAcp: true, acpFactory, sessionGraceMs: 0 });
+  const st = await bridge.start();
+  const origin = `https://localhost:${bridge.httpsPort}`;
+
+  const connectDeck = (paneId, title) =>
+    new Promise((resolve, reject) => {
+      const ws = new WebSocket(`wss://localhost:${bridge.httpsPort}/ws?token=${bridge.uiSessionToken}&paneId=${paneId}`, {
+        headers: { Origin: origin },
+        rejectUnauthorized: false,
+      });
+      const inbox = [];
+      const rpcCalls = [];
+      ws.on("message", (raw) => {
+        const m = JSON.parse(raw.toString("utf8"));
+        inbox.push(m);
+        if (m.type === "office:request") {
+          rpcCalls.push(m);
+          ws.send(JSON.stringify({ type: "office:response", rpcId: m.rpcId, ok: true, result: { deck: paneId, action: m.action } }));
+        }
+      });
+      ws.once("open", () => {
+        ws.send(JSON.stringify({ type: "office:hello", hostInfo: { hostedInPowerPoint: true, platform: "Mac" }, deckTitle: title }));
+        setTimeout(() => resolve({ ws, inbox, rpcCalls }), 40);
+      });
+      ws.once("error", reject);
+    });
+
+  const postRpc = async (body, headers = {}) => {
+    const r = await fetch(`${st.controlUrl}/rpc`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${st.token}`, ...headers },
+      body: JSON.stringify(body),
+    });
+    return { status: r.status, json: await r.json() };
+  };
+
+  try {
+    const deckA = await connectDeck("pane_deck_A", "Deck Alpha");
+    const deckB = await connectDeck("pane_deck_B", "Deck Beta");
+
+    // 1. Both decks got separate isolated ACP instances bound to their own paneId
+    const deckAAcp = spawnedAcps.find((a) => a.env.PPT_LIVE_CLIENT_ID === "pane_deck_A");
+    const deckBAcp = spawnedAcps.find((a) => a.env.PPT_LIVE_CLIENT_ID === "pane_deck_B");
+    assert.ok(deckAAcp && deckBAcp && deckAAcp !== deckBAcp, "Each open PowerPoint deck must get its own isolated ACP worker");
+
+    // 2. Sending concurrent chat prompts on Deck A & Deck B never leaks deltas across decks
+    deckA.ws.send(JSON.stringify({ type: "chat:send", text: "使用设计skill优化 Deck A", enabledMods: ["design-skill"] }));
+    deckB.ws.send(JSON.stringify({ type: "chat:send", text: "普通修改 Deck B", enabledMods: [] }));
+    await new Promise((r) => setTimeout(r, 60));
+
+    const aDeltas = deckA.inbox.filter((m) => m.type === "chat:delta").map((m) => m.text);
+    const bDeltas = deckB.inbox.filter((m) => m.type === "chat:delta").map((m) => m.text);
+    assert.deepEqual(aDeltas, ["Reply from pane_deck_A"]);
+    assert.deepEqual(bDeltas, ["Reply from pane_deck_B"]);
+    assert.match(deckAAcp.prompts[0], /\*\*design-skill\*\*/);
+    assert.match(deckBAcp.prompts[0], /All optional Skill Mods are currently DISABLED/);
+
+    // 3. /rpc with explicit clientId routes strictly to that deck (never cross-contaminating)
+    const [rA, rB] = await Promise.all([
+      postRpc({ action: "get_deck_overview", params: {}, meta: { clientId: "pane_deck_A" } }),
+      postRpc({ action: "get_deck_overview", params: {}, meta: { clientId: "pane_deck_B" } }),
+    ]);
+    assert.equal(rA.status, 200);
+    assert.equal(rB.status, 200);
+    assert.equal(rA.json.result.deck, "pane_deck_A");
+    assert.equal(rB.json.result.deck, "pane_deck_B");
+
+    // 4. get_status lists BOTH connectedDecks cleanly
+    const stRes = await postRpc({ action: "get_status", params: {} });
+    assert.equal(stRes.json.result.connectedDecks.length, 2);
+
+    // 5. Closing Deck A rejects explicit Deck A RPC cleanly instead of silently mutating Deck B!
+    deckA.ws.close();
+    await new Promise((r) => setTimeout(r, 50));
+    const afterClose = await postRpc({ action: "get_deck_overview", params: {}, meta: { clientId: "pane_deck_A" } });
+    assert.equal(afterClose.status, 500);
+    assert.match(afterClose.json.error, /disconnected/i);
+    assert.equal(deckAAcp.stopped, true);
+    assert.equal(deckBAcp.stopped, false);
+
+    deckB.ws.close();
+  } finally {
+    await bridge.stop();
+  }
+});
+
+test("Property T: Multi-Slide parallel workers enforce slide-lock guardrail, honor maxParallelWorkers cap, and serialize per-deck Office.js RPCs", async () => {
+  // 1. Pure enforceSlideLock invariants
+  assert.equal(enforceSlideLock("get_slide_detail", { slideId: "other_slide" }, "slide_2").allowed, true);
+  const pinned = enforceSlideLock("update_shape_text", { slideIndex: 99, shapeId: "sh1", text: "ok" }, "slide_2");
+  assert.equal(pinned.allowed, true);
+  assert.equal(pinned.params.slideId, "slide_2");
+  assert.equal(pinned.params.slideIndex, undefined);
+  assert.equal(enforceSlideLock("update_shape_text", { slideId: "slide_5", shapeId: "sh1", text: "bad" }, "slide_2").allowed, false);
+  assert.equal(enforceSlideLock("manage_slide", { operation: "delete", slideId: "slide_2" }, "slide_2").allowed, false);
+  assert.equal(enforceSlideLock("manage_slide", { operation: "apply_layout", slideId: "slide_2", layoutId: "L1" }, "slide_2").allowed, true);
+  assert.equal(enforceSlideLock("insert_rich_slides", { replaceSlideId: "slide_2", slides: [{}] }, "slide_2").allowed, true);
+  assert.equal(enforceSlideLock("insert_rich_slides", { replaceSlideId: "slide_9", slides: [{}] }, "slide_2").allowed, false);
+  assert.equal(enforceSlideLock("insert_rich_slides", { insertAtStart: true, slides: [{}] }, "slide_2").allowed, false);
+
+  // 2. Live Bridge parallel worker pool concurrency cap (maxParallelWorkers=2 for 3 slides) + HTTP 403 slide-lock enforcement + serialized RPC
+  const { EventEmitter } = await import("node:events");
+  const pki = generateLocalPkiPem(365);
+  let activePromptCount = 0;
+  let maxObservedConcurrent = 0;
+  const slideResolvers = [];
+
+  const acpFactory = (opts) => {
+    const ev = new EventEmitter();
+    ev.env = opts.env || {};
+    ev.isMcpOnly = false;
+    ev.initialized = false;
+    ev.backendSpec = { mode: "agy", label: "MockACP" };
+    ev.getStatus = () => ({ backendMode: "agy", backendLabel: "MockACP", initialized: ev.initialized, activeTurn: false, configOptions: [] });
+    ev.start = async () => { ev.initialized = true; ev.emit("session_ready", ev.getStatus()); return ev.getStatus(); };
+    ev.stop = async () => {};
+    ev.setConfigOption = async () => [];
+    ev.respondPermission = () => true;
+    ev.cancelTurn = () => {};
+    ev.prompt = async () => {
+      if (ev.env.PPT_LIVE_WORKER_ID && ev.env.PPT_LIVE_WORKER_ID !== "main") {
+        activePromptCount++;
+        maxObservedConcurrent = Math.max(maxObservedConcurrent, activePromptCount);
+        ev.emit("turn_start", { sessionId: "s" });
+        await new Promise((r) => slideResolvers.push(() => { activePromptCount--; r(); }));
+        ev.emit("message_delta", { sessionId: "s", text: `Done ${ev.env.PPT_LIVE_LOCK_SLIDE_ID}` });
+        ev.emit("turn_end", { sessionId: "s" });
+      }
+    };
+    return ev;
+  };
+
+  const bridge = new PowerPointLiveBridge({ httpsPort: 0, controlPort: 0, tls: pki, autoStartAcp: true, acpFactory, maxParallelWorkers: 2, sessionGraceMs: 0 });
+  const st = await bridge.start();
+  const origin = `https://localhost:${bridge.httpsPort}`;
+
+  let inFlightOffice = 0;
+  let maxConcurrentOffice = 0;
+  const ws = new WebSocket(`wss://localhost:${bridge.httpsPort}/ws?token=${bridge.uiSessionToken}&paneId=pane_multi`, {
+    headers: { Origin: origin },
+    rejectUnauthorized: false,
+  });
+  const inbox = [];
+  ws.on("message", (raw) => {
+    const m = JSON.parse(raw.toString("utf8"));
+    inbox.push(m);
+    if (m.type === "office:request") {
+      inFlightOffice++;
+      maxConcurrentOffice = Math.max(maxConcurrentOffice, inFlightOffice);
+      setTimeout(() => {
+        inFlightOffice--;
+        ws.send(JSON.stringify({ type: "office:response", rpcId: m.rpcId, ok: true, result: { echoedSlideId: m.params.slideId || null } }));
+      }, 25);
+    }
+  });
+  await new Promise((r) => ws.once("open", r));
+  ws.send(JSON.stringify({ type: "office:hello", hostInfo: { hostedInPowerPoint: true, platform: "PC" }, deckTitle: "MultiSlide" }));
+  await new Promise((r) => setTimeout(r, 40));
+
+  try {
+    // Spawn 3 slide workers with maxParallelWorkers=2 -> 2 start immediately, 3rd queues and runs when one finishes
+    ws.send(
+      JSON.stringify({
+        type: "worker:spawn",
+        tasks: [
+          { slideId: "s_1", slideIndex: 1, slideTitle: "Cover", comment: "Polish cover" },
+          { slideId: "s_2", slideIndex: 2, slideTitle: "Data", comment: "Fix table" },
+          { slideId: "s_3", slideIndex: 3, slideTitle: "Summary", comment: "Add takeaways" },
+        ],
+      })
+    );
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(maxObservedConcurrent, 2, "Must respect maxParallelWorkers=2 concurrency cap");
+    assert.equal(slideResolvers.length, 2, "Exactly 2 slide workers should be running initially while #3 is queued");
+
+    // While parallel workers run, verify Bridge enforces HTTP 403 on cross-slide mutation and serializes Office.js micro-RPCs
+    const rpcPost = async (body) => {
+      const r = await fetch(`${st.controlUrl}/rpc`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${st.token}` },
+        body: JSON.stringify(body),
+      });
+      return { status: r.status, json: await r.json() };
+    };
+    const [badCross, ok1, ok2] = await Promise.all([
+      rpcPost({ action: "update_shape_text", params: { slideId: "s_2", shapeId: "x", text: "hack" }, meta: { clientId: "pane_multi", lockSlideId: "s_1" } }),
+      rpcPost({ action: "update_shape_text", params: { shapeId: "a", text: "hi" }, meta: { clientId: "pane_multi", lockSlideId: "s_1" } }),
+      rpcPost({ action: "update_shape_text", params: { shapeId: "b", text: "yo" }, meta: { clientId: "pane_multi", lockSlideId: "s_2" } }),
+    ]);
+    assert.equal(badCross.status, 403);
+    assert.equal(ok1.status, 200);
+    assert.equal(ok2.status, 200);
+    assert.equal(ok1.json.result.echoedSlideId, "s_1");
+    assert.equal(ok2.json.result.echoedSlideId, "s_2");
+    assert.equal(maxConcurrentOffice, 1, "Office.js RPCs targeting the same PowerPoint window must serialize cleanly");
+
+    // Complete first worker -> 3rd queued worker must auto-launch!
+    slideResolvers.shift()();
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(slideResolvers.length, 2, "Queued slide #3 must auto-launch once a slot frees up");
+    while (slideResolvers.length) slideResolvers.shift()();
+    await new Promise((r) => setTimeout(r, 60));
+
+    const doneDeltas = inbox.filter((m) => m.type === "chat:delta").map((m) => m.text).sort();
+    assert.deepEqual(doneDeltas, ["Done s_1", "Done s_2", "Done s_3"]);
+  } finally {
+    ws.close();
+    await bridge.stop();
+  }
+});
+
+test("Property U: Adversarial security & lifecycle regressions (pinned clientId bypass, replaceSlideId rebind, orphan ACP children, strict get_status, atomic worker:spawn, reload permission replay)", async () => {
+  const { EventEmitter } = await import("node:events");
+  const { AgyAcpClient } = await import("../bridge/acp-client.mjs");
+
+  // 1. P2-13: "去冗余" triggers tudoujie
+  const catalog = loadSkillModsCatalog();
+  const trig = detectTriggeredSkillMods("帮我把这页去冗余", catalog);
+  assert.deepEqual(trig.map((m) => m.id), ["tudoujie"]);
+
+  // 2. P0-4: enforceSlideLock rejects non-replace and multi-slide insert_rich_slides
+  assert.equal(enforceSlideLock("insert_rich_slides", { slides: [{ title: "Extra" }] }, "s_1").allowed, false);
+  assert.equal(enforceSlideLock("insert_rich_slides", { replaceSlideId: "s_1", slides: [{ title: "A" }, { title: "B" }] }, "s_1").allowed, false);
+  assert.equal(enforceSlideLock("insert_rich_slides", { replaceSlideId: "s_1", slides: [{ title: "OnlyOne" }] }, "s_1").allowed, true);
+
+  // 3. P1-5: AgyAcpClient start()+stop() and start()+start({force:true}) leak ZERO orphan child processes
+  const spawnedPids = [];
+  const fakeAcpScript = `
+    const rl = require('readline').createInterface({ input: process.stdin });
+    rl.on('line', (line) => {
+      try {
+        const m = JSON.parse(line);
+        if (m.method === 'initialize') setTimeout(() => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { agentInfo: { name: 'mock', version: '1' } } }) + '\\n'), 40);
+        else if (m.method === 'session/new') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { sessionId: 's1', configOptions: [] } }) + '\\n');
+      } catch {}
+    });
+  `;
+  const acp1 = new AgyAcpClient({ backend: "acp", acpCommand: process.execPath, acpArgs: ["-e", fakeAcpScript] });
+  const p1 = acp1.start().catch(() => {});
+  await new Promise((r) => setTimeout(r, 15));
+  if (acp1.proc?.pid) spawnedPids.push(acp1.proc.pid);
+  await acp1.stop();
+  await p1;
+  await new Promise((r) => setTimeout(r, 80));
+  for (const pid of spawnedPids) {
+    let alive = true;
+    try { process.kill(pid, 0); } catch { alive = false; }
+    assert.equal(alive, false, `Orphan child pid ${pid} must not survive start()+stop()`);
+  }
+
+  const acp2 = new AgyAcpClient({ backend: "acp", acpCommand: process.execPath, acpArgs: ["-e", fakeAcpScript] });
+  const forcePids = [];
+  const f1 = acp2.start().catch(() => {});
+  await new Promise((r) => setTimeout(r, 15));
+  if (acp2.proc?.pid) forcePids.push(acp2.proc.pid);
+  const f2 = acp2.start({ force: true }).catch(() => {});
+  await new Promise((r) => setTimeout(r, 25));
+  if (acp2.proc?.pid) forcePids.push(acp2.proc.pid);
+  await f2;
+  await f1;
+  await acp2.stop();
+  await new Promise((r) => setTimeout(r, 80));
+  for (const pid of new Set(forcePids)) {
+    let alive = true;
+    try { process.kill(pid, 0); } catch { alive = false; }
+    assert.equal(alive, false, `Force-restart child pid ${pid} must not leak after stop()`);
+  }
+
+  // 4. Bridge adversarial suite: P0-1 pinned MCP clientId bypass, P0-4 replaceSlideId rebind, P1-6 queued worker guards, P1-8 reload replay, P1-9 strict get_status, P1-10 atomic worker:spawn
+  const pki = generateLocalPkiPem(365);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ppt-adv-"));
+  const stateFile = path.join(tmpDir, "bridge.json");
+  const prevStateEnv = process.env.POWERPOINT_LIVE_STATE_FILE;
+  process.env.POWERPOINT_LIVE_STATE_FILE = stateFile;
+
+  const mockAcps = [];
+  const acpFactory = (opts) => {
+    const ev = new EventEmitter();
+    ev.env = opts.env || {};
+    ev.isMcpOnly = false;
+    ev.initialized = false;
+    ev.pendingPerms = [];
+    ev.backendSpec = { mode: "agy", label: "MockACP" };
+    ev.getStatus = () => ({ backendMode: "agy", backendLabel: "MockACP", initialized: ev.initialized, activeTurn: false, configOptions: [] });
+    ev.getPendingPermissions = () => [...ev.pendingPerms];
+    ev.start = async () => { ev.initialized = true; ev.emit("session_ready", ev.getStatus()); return ev.getStatus(); };
+    ev.stop = async () => {};
+    ev.setConfigOption = async () => [];
+    ev.cancelTurn = () => {};
+    ev.respondPermission = (reqId) => {
+      const idx = ev.pendingPerms.findIndex((p) => p.requestId === String(reqId));
+      if (idx === -1) return false;
+      ev.pendingPerms.splice(idx, 1);
+      return true;
+    };
+    ev.prompt = async () => {
+      if (ev.env.PPT_LIVE_WORKER_ID && ev.env.PPT_LIVE_WORKER_ID !== "main") {
+        ev.emit("turn_start", { sessionId: "s" });
+        await new Promise(() => {}); // hold slot open for concurrency test
+      }
+    };
+    mockAcps.push(ev);
+    return ev;
+  };
+
+  const bridge = new PowerPointLiveBridge({ httpsPort: 0, controlPort: 0, tls: pki, autoStartAcp: true, acpFactory, maxParallelWorkers: 1, sessionGraceMs: 5000 });
+  const st = await bridge.start();
+  const origin = `https://localhost:${bridge.httpsPort}`;
+  let deckBHitCount = 0;
+
+  const connectPane = (paneId) =>
+    new Promise((resolve, reject) => {
+      const ws = new WebSocket(`wss://localhost:${bridge.httpsPort}/ws?token=${bridge.uiSessionToken}&paneId=${paneId}`, {
+        headers: { Origin: origin },
+        rejectUnauthorized: false,
+      });
+      const inbox = [];
+      ws.on("message", (raw) => {
+        const m = JSON.parse(raw.toString("utf8"));
+        inbox.push(m);
+        if (m.type === "office:request") {
+          if (paneId === "pane_B") deckBHitCount++;
+          const res = m.action === "insert_slides_base64"
+            ? { inserted: true, replacedSlideId: m.params.replaceSlideId, insertedSlideIds: ["s_1_new"], totalSlideCount: 2 }
+            : { ok: true, echoedSlideId: m.params.slideId || null, deck: paneId };
+          ws.send(JSON.stringify({ type: "office:response", rpcId: m.rpcId, ok: true, result: res }));
+        }
+      });
+      ws.once("open", () => {
+        ws.send(JSON.stringify({ type: "office:hello", hostInfo: { hostedInPowerPoint: true, platform: "Mac" }, deckTitle: paneId }));
+        setTimeout(() => resolve({ ws, inbox }), 40);
+      });
+      ws.once("error", reject);
+    });
+
+  try {
+    const a1 = await connectPane("pane_A");
+    const b1 = await connectPane("pane_B");
+
+    // P0-1: Real mcp-server.mjs pinned to pane_A MUST refuse params.clientId="pane_B"
+    const mcp = spawn(process.execPath, [path.join(ROOT_DIR, "plugin", "scripts", "mcp-server.mjs")], {
+      env: { ...process.env, POWERPOINT_LIVE_STATE_FILE: stateFile, PPT_LIVE_CLIENT_ID: "pane_A" },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const mcpLines = [];
+    let buf = "";
+    mcp.stdout.on("data", (d) => {
+      buf += d.toString("utf8");
+      let nl;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const l = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (l) mcpLines.push(JSON.parse(l));
+      }
+    });
+    mcp.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "ppt_manage_slide", arguments: { operation: "delete", slideIndex: 1, clientId: "pane_B" } } }) + "\n");
+    await new Promise((r) => setTimeout(r, 150));
+    mcp.stdin.end();
+    assert.equal(mcpLines[0]?.result?.isError, true, "Pinned MCP server must reject cross-deck params.clientId override");
+    assert.equal(deckBHitCount, 0, "Deck B must NEVER be touched by a pane_A-pinned MCP server");
+
+    // P1-10: Atomic worker:spawn rejects bad 2nd task with ZERO partial leak & rejects duplicate slideId
+    a1.ws.send(JSON.stringify({ type: "worker:spawn", tasks: [{ slideId: "s_1", slideIndex: 1, comment: "ok" }, { slideId: "", slideIndex: 2, comment: "bad" }] }));
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(bridge.deckSessions.get("pane_A").workers.size, 1, "Failed batch worker:spawn must not leak partial workers");
+
+    // Spawn 2 valid slide workers (maxParallelWorkers=1 -> s_1 starts, s_2 stays queued)
+    a1.ws.send(JSON.stringify({ type: "worker:spawn", tasks: [{ slideId: "s_1", slideIndex: 1, comment: "r1" }, { slideId: "s_2", slideIndex: 2, comment: "r2" }] }));
+    await new Promise((r) => setTimeout(r, 60));
+    const sessA = bridge.deckSessions.get("pane_A");
+    const slideWorkers = [...sessA.workers.values()].filter((w) => w.kind === "slide");
+    assert.equal(slideWorkers.length, 2);
+    const w1 = slideWorkers.find((w) => w.slideId === "s_1");
+    const w2 = slideWorkers.find((w) => w.slideId === "s_2");
+    assert.equal(w2.status, "queued");
+
+    // P1-6: session:set_config on queued worker must NOT crash; duplicate slideId spawn must be rejected
+    a1.ws.send(JSON.stringify({ type: "session:set_config", threadId: w2.threadId, configId: "mode", value: "auto" }));
+    a1.ws.send(JSON.stringify({ type: "worker:spawn", tasks: [{ slideId: "s_1", slideIndex: 1, comment: "dup" }] }));
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal([...sessA.workers.values()].filter((w) => w.kind === "slide").length, 2, "Duplicate slideId worker must be rejected");
+    const errs = a1.inbox.filter((m) => m.type === "chat:error").map((m) => m.message);
+    assert.ok(!errs.some((e) => /Cannot read properties of null/i.test(e)), "Queued worker config update must never throw null TypeError");
+
+    // P0-4: replaceSlideId on w1 atomically rebinds w1.slideId from s_1 -> s_1_new so follow-ups work & foreign s_2 still 403s
+    const rpcPost = async (body, headers = {}) => {
+      const r = await fetch(`${st.controlUrl}/rpc`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${st.token}`, ...headers },
+        body: JSON.stringify(body),
+      });
+      return { status: r.status, json: await r.json() };
+    };
+    const rep = await rpcPost({
+      action: "insert_rich_slides",
+      params: { replaceSlideId: "s_1", slides: [{ title: "Replaced" }] },
+      meta: { clientId: "pane_A", workerId: w1.threadId, lockSlideId: "s_1" },
+    });
+    assert.equal(rep.status, 200);
+    assert.equal(w1.slideId, "s_1_new", "Server must atomically rebind worker.slideId to replacement slideId");
+    const followUp = await rpcPost({
+      action: "update_shape_text",
+      params: { slideId: "s_1", shapeId: "sh1", text: "updated" },
+      meta: { clientId: "pane_A", workerId: w1.threadId, lockSlideId: "s_1" },
+    });
+    assert.equal(followUp.status, 200);
+    assert.equal(followUp.json.result.echoedSlideId, "s_1_new");
+    const foreignMut = await rpcPost({
+      action: "update_shape_text",
+      params: { slideId: "s_2", shapeId: "sh2", text: "nope" },
+      meta: { clientId: "pane_A", workerId: w1.threadId, lockSlideId: "s_1" },
+    });
+    assert.equal(foreignMut.status, 403);
+
+    // P1-8: Reload reattach replays pending permissions & closes superseded socket cleanly
+    const mainAcpA = sessA.workers.get("main").acp;
+    mainAcpA.pendingPerms.push({ requestId: "perm_99", sessionId: "s", toolCall: { title: "Edit" }, options: [] });
+    const a2 = await connectPane("pane_A");
+    const welcome2 = a2.inbox.find((m) => m.type === "bridge:welcome");
+    assert.equal(welcome2.reattached, true);
+    assert.equal(welcome2.pendingPermissions.length, 1);
+    assert.equal(welcome2.pendingPermissions[0].requestId, "perm_99");
+
+    // P1-9: Closing pane_A -> get_status(clientId=pane_A) MUST return powerPointConnected=false (never leak pane_B!)
+    a2.ws.close();
+    await new Promise((r) => setTimeout(r, 50));
+    const stClosed = await rpcPost({ action: "get_status", params: {}, meta: { clientId: "pane_A" } });
+    assert.equal(stClosed.status, 200);
+    assert.equal(stClosed.json.result.powerPointConnected, false);
+    assert.equal(stClosed.json.result.activeClient, null);
+
+    // P1-3 (Round 2): Closing a parallel slide worker rejects late in-flight /rpc mutations with HTTP 403
+    b1.ws.send(JSON.stringify({ type: "worker:spawn", tasks: [{ slideId: "b_s1", slideIndex: 1, comment: "edit b1" }] }));
+    await new Promise((r) => setTimeout(r, 50));
+    const sessB = bridge.deckSessions.get("pane_B");
+    const bw1 = [...sessB.workers.values()].find((w) => w.kind === "slide");
+    assert.ok(bw1);
+    b1.ws.send(JSON.stringify({ type: "worker:close", threadId: bw1.threadId }));
+    await new Promise((r) => setTimeout(r, 40));
+    const lateClosed = await rpcPost({
+      action: "update_shape_text",
+      params: { slideId: "b_s1", shapeId: "sh1", text: "late" },
+      meta: { clientId: "pane_B", workerId: bw1.threadId, lockSlideId: "b_s1" },
+    });
+    assert.equal(lateClosed.status, 403, "Closed parallel slide worker must be blocked from late /rpc mutations");
+
+    // P1-1 & P1-2 (Round 2): AgyAcpClient cancelTurn emits permission_resolved and mid-turn newSession tags stale error
+    const cancelScript = `
+      const rl = require('readline').createInterface({ input: process.stdin });
+      let promptId = null;
+      rl.on('line', (line) => {
+        const m = JSON.parse(line);
+        if (m.method === 'initialize') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { agentInfo: { name: 'mock', version: '1' } } }) + '\\n');
+        else if (m.method === 'session/new') {
+          if (promptId !== null) {
+            process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: promptId, error: { code: -32001, message: 'Request cancelled' } }) + '\\n');
+            promptId = null;
+          }
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { sessionId: 's_' + m.id, configOptions: [] } }) + '\\n');
+        } else if (m.method === 'session/prompt') {
+          promptId = m.id;
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 77, method: 'session/request_permission', params: { sessionId: m.params.sessionId, toolCall: { title: 'Test' }, options: [{ optionId: 'allow_once', kind: 'allow_once' }] } }) + '\\n');
+        } else if (m.method === 'session/cancel' && promptId !== null) {
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: promptId, error: { code: -32001, message: 'Request cancelled' } }) + '\\n');
+          promptId = null;
+        }
+      });
+    `;
+    const acp3 = new AgyAcpClient({ backend: "acp", acpCommand: process.execPath, acpArgs: ["-e", cancelScript] });
+    try {
+      const resolvedEvents = [];
+      acp3.on("permission_resolved", (e) => resolvedEvents.push(e));
+      await acp3.start();
+      const pTurn = acp3.prompt("go").catch((e) => e);
+      await new Promise((r) => setTimeout(r, 60));
+      acp3.cancelTurn();
+      await pTurn;
+      assert.equal(resolvedEvents.length, 1, "cancelTurn must emit permission_resolved for cancelled pending permissions");
+      assert.equal(resolvedEvents[0].requestId, "77");
+
+      // Mid-turn newSession must mark aborted turn error as _staleTurn so Bridge never leaks spurious chat:error
+      const pTurn2 = acp3.prompt("go2").catch((e) => e);
+      await new Promise((r) => setTimeout(r, 60));
+      await acp3.newSession();
+      const err2 = await pTurn2;
+      assert.equal(err2?._staleTurn, true, "Mid-turn newSession must tag superseded prompt error with _staleTurn");
+    } finally {
+      await acp3.stop();
+    }
+
+    b1.ws.close();
+  } finally {
+    await bridge.stop();
+    if (prevStateEnv === undefined) delete process.env.POWERPOINT_LIVE_STATE_FILE;
+    else process.env.POWERPOINT_LIVE_STATE_FILE = prevStateEnv;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Property V: Multimodal image attachments validate raster magic bytes, reject SVG/spoofed/oversized payloads, forward ACP image blocks + local paths, clean up uploads on disconnect, and preserve images in queue/recall", async () => {
+  const { EventEmitter } = await import("node:events");
+  const validPngB64 = fs.readFileSync(path.join(ROOT_DIR, "addin", "public", "icons", "icon-32.png")).toString("base64");
+
+  // 1. Pure validateAttachedImages security & limit invariants (including exact boundary with base64 '=' padding)
+  const pngBuf = fs.readFileSync(path.join(ROOT_DIR, "addin", "public", "icons", "icon-32.png"));
+  const ok = validateAttachedImages(
+    [{ name: "../weird/path/chart.png", mimeType: "image/png", data: validPngB64, width: 32, height: 32 }],
+    { maxBytesPerImage: pngBuf.length }
+  );
+  assert.equal(ok.length, 1);
+  assert.equal(ok[0].mimeType, "image/png");
+  assert.equal(ok[0].ext, "png");
+  assert.ok(!ok[0].name.includes("/") && !ok[0].name.includes("\\"), "Filename must strip path separators");
+
+  // Reject SVG / HTML / spoofed PNG magic / invalid base64 / >6 count / oversized
+  const svgB64 = Buffer.from("<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>").toString("base64");
+  assert.throws(() => validateAttachedImages([{ mimeType: "image/svg+xml", data: svgB64 }]), /Unsupported image type/i);
+  assert.throws(() => validateAttachedImages([{ mimeType: "image/png", data: svgB64 }]), /raster signature/i);
+  assert.throws(() => validateAttachedImages([{ mimeType: "image/png", data: "not!valid!base64@@@" }]), /invalid base64/i);
+  assert.throws(
+    () => validateAttachedImages(Array.from({ length: 7 }, () => ({ mimeType: "image/png", data: validPngB64 }))),
+    /Too many images/i
+  );
+  assert.throws(
+    () => validateAttachedImages([{ mimeType: "image/png", data: validPngB64 }], { maxBytesPerImage: 10 }),
+    /limit/i
+  );
+
+  // 2. PromptQueue preserves images through enqueue -> recall -> re-enqueue -> steer -> consume
+  const q = createPromptQueue();
+  const imgObj = { id: "att_1", name: "shot.png", mimeType: "image/png", data: validPngB64 };
+  assert.ok(q.enqueue("", [imgObj]), "Image-only message must enqueue cleanly");
+  const recalled = q.recallLast("extra text", []);
+  assert.equal(recalled.nextDraft, "extra text");
+  assert.equal(recalled.nextImages.length, 1);
+  assert.equal(recalled.nextImages[0].name, "shot.png");
+  const q2 = q.enqueue("Use this image", recalled.nextImages);
+  q.requestImmediate(q2.id);
+  const drained = q.consumeNext({ allowAutoDrain: false });
+  assert.equal(drained.immediate, true);
+  assert.equal(drained.item.images.length, 1);
+
+  // 3. Bridge end-to-end multimodal chat:send:
+  //    - sends [image block, text block] when promptCapabilities.image === true
+  //    - saves file locally inside isolated uploads dir and injects savedPath into prompt
+  //    - falls back to text-only + local path when promptCapabilities.image === false
+  //    - deletes session uploads directory cleanly on disconnect
+  const tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "ppt-img-data-"));
+  const prevDataDir = process.env.POWERPOINT_LIVE_DATA_DIR;
+  process.env.POWERPOINT_LIVE_DATA_DIR = tmpDataDir;
+  const pki = generateLocalPkiPem(365);
+  const receivedPrompts = [];
+  let inlineCap = true;
+
+  const acpFactory = (opts) => {
+    const ev = new EventEmitter();
+    ev.env = opts.env || {};
+    ev.isMcpOnly = false;
+    ev.initialized = false;
+    ev.promptCapabilities = { image: inlineCap };
+    ev.backendSpec = { mode: "agy", label: "MockACP" };
+    ev.getStatus = () => ({ backendMode: "agy", backendLabel: "MockACP", initialized: ev.initialized, activeTurn: false, configOptions: [], promptCapabilities: ev.promptCapabilities });
+    ev.getPendingPermissions = () => [];
+    ev.start = async () => { ev.initialized = true; ev.emit("session_ready", ev.getStatus()); return ev.getStatus(); };
+    ev.stop = async () => {};
+    ev.setConfigOption = async () => [];
+    ev.cancelTurn = () => {};
+    ev.respondPermission = () => false;
+    ev.prompt = async (blocks) => {
+      receivedPrompts.push(blocks);
+      ev.emit("turn_start", { sessionId: "s" });
+      ev.emit("turn_end", { sessionId: "s" });
+    };
+    return ev;
+  };
+
+  const bridge = new PowerPointLiveBridge({ httpsPort: 0, controlPort: 0, tls: pki, autoStartAcp: true, acpFactory, sessionGraceMs: 0 });
+  await bridge.start();
+  const origin = `https://localhost:${bridge.httpsPort}`;
+  let savedFilePath = null;
+
+  try {
+    const ws = new WebSocket(`wss://localhost:${bridge.httpsPort}/ws?token=${bridge.uiSessionToken}&paneId=pane_img1`, {
+      headers: { Origin: origin },
+      rejectUnauthorized: false,
+    });
+    const inbox = [];
+    ws.on("message", (raw) => inbox.push(JSON.parse(raw.toString("utf8"))));
+    await new Promise((r) => ws.once("open", r));
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Image-only prompt (no text) with inline image capability ON
+    ws.send(JSON.stringify({
+      type: "chat:send",
+      text: "",
+      images: [{ name: "ref.png", mimeType: "image/png", data: validPngB64, width: 32, height: 32 }],
+    }));
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(receivedPrompts.length, 1);
+    assert.equal(receivedPrompts[0].length, 2, "Must pass [image, text] content blocks when promptCapabilities.image is true");
+    assert.equal(receivedPrompts[0][0].type, "image");
+    assert.equal(receivedPrompts[0][0].mimeType, "image/png");
+    assert.equal(receivedPrompts[0][0].data, validPngB64);
+    assert.equal(receivedPrompts[0][1].type, "text");
+    const pathMatch = receivedPrompts[0][1].text.match(/local path: `([^`]+)`/);
+    assert.ok(pathMatch, "Prompt must include saved local path for ppt_add_image / read_file");
+    savedFilePath = pathMatch[1];
+    assert.ok(fs.existsSync(savedFilePath), "Saved image file must exist on disk while session is active");
+
+    // Spoofed SVG disguised as PNG must return chat:error without reaching ACP
+    ws.send(JSON.stringify({
+      type: "chat:send",
+      text: "check this",
+      images: [{ name: "evil.png", mimeType: "image/png", data: svgB64 }],
+    }));
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(receivedPrompts.length, 1, "Invalid image must be rejected before reaching ACP");
+    assert.ok(inbox.some((m) => m.type === "chat:error" && /raster signature/i.test(m.message)));
+
+    // Closing session cleans up uploaded image files on disk
+    ws.close();
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(fs.existsSync(savedFilePath), false, "Session upload directory must be cleaned up after session closes");
+
+    // Fallback test when an external ACP agent sets promptCapabilities.image = false
+    inlineCap = false;
+    const ws2 = new WebSocket(`wss://localhost:${bridge.httpsPort}/ws?token=${bridge.uiSessionToken}&paneId=pane_img2`, {
+      headers: { Origin: origin },
+      rejectUnauthorized: false,
+    });
+    await new Promise((r) => ws2.once("open", r));
+    await new Promise((r) => setTimeout(r, 40));
+    ws2.send(JSON.stringify({
+      type: "chat:send",
+      text: "describe",
+      images: [{ name: "ref2.png", mimeType: "image/png", data: validPngB64 }],
+    }));
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(receivedPrompts.length, 2);
+    assert.equal(receivedPrompts[1].length, 1, "When promptCapabilities.image is false, send text block with local path only");
+    assert.equal(receivedPrompts[1][0].type, "text");
+    assert.match(receivedPrompts[1][0].text, /local path: `/);
+    ws2.close();
+
+    // 4. AgyAcpClient pre-init promptCapabilities.image=false filter + mid-turn newSession S1 delta suppression & S2 routing
+    const { AgyAcpClient } = await import("../bridge/acp-client.mjs");
+    const capScript = `
+      const rl = require('readline').createInterface({ input: process.stdin });
+      let sessSeq = 0;
+      let promptId = null;
+      rl.on('line', (line) => {
+        const m = JSON.parse(line);
+        if (m.method === 'initialize') {
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { agentInfo: { name: 'noimg', version: '1' }, agentCapabilities: { promptCapabilities: { image: false } } } }) + '\\n');
+        } else if (m.method === 'session/new') {
+          const nextSid = 'S' + (++sessSeq);
+          if (sessSeq === 2) {
+            // Emit a delayed S1 delta before resolving S2 to verify S1 deltas are dropped!
+            process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'S1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'STALE_S1' } } } }) + '\\n');
+            if (promptId !== null) {
+              process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: promptId, error: { code: -32001, message: 'Request cancelled' } }) + '\\n');
+              promptId = null;
+            }
+            setTimeout(() => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { sessionId: nextSid, configOptions: [] } }) + '\\n'), 40);
+          } else {
+            process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { sessionId: nextSid, configOptions: [] } }) + '\\n');
+          }
+        } else if (m.method === 'session/prompt') {
+          const types = (m.params.prompt || []).map((b) => b.type).join(',');
+          if (m.params.sessionId === 'S1') {
+            promptId = m.id;
+            process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'S1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'TYPES:' + types } } } }) + '\\n');
+          } else {
+            process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: m.params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'GOT:' + m.params.sessionId + ':' + types } } } }) + '\\n');
+            process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } }) + '\\n');
+          }
+        }
+      });
+    `;
+    const acpCap = new AgyAcpClient({ backend: "acp", acpCommand: process.execPath, acpArgs: ["-e", capScript] });
+    const deltas = [];
+    acpCap.on("message_delta", (d) => deltas.push(d.text));
+    try {
+      // Send image block BEFORE initialize: prompt() starts ACP, learns image=false, and strips image block!
+      const p1 = acpCap.prompt([{ type: "image", mimeType: "image/png", data: validPngB64 }, { type: "text", text: "hi" }]).catch(() => {});
+      await new Promise((r) => setTimeout(r, 80));
+      assert.ok(deltas.includes("TYPES:text"), `Expected image block stripped when agentCapabilities.promptCapabilities.image===false, got ${JSON.stringify(deltas)}`);
+      // Trigger mid-turn newSession AND immediately send next prompt -> S1 delta must be dropped and prompt must land on S2!
+      const ns = acpCap.newSession();
+      const p2 = acpCap.prompt([{ type: "image", mimeType: "image/png", data: validPngB64 }, { type: "text", text: "next" }]);
+      await Promise.all([ns, p2, p1]);
+      assert.ok(!deltas.includes("STALE_S1"), "Delayed S1 deltas during newSession must be dropped");
+      assert.ok(deltas.includes("GOT:S2:text"), `Fast prompt during newSession must wait and run on S2 without image block, got ${JSON.stringify(deltas)}`);
+    } finally {
+      await acpCap.stop();
+    }
+  } finally {
+    await bridge.stop();
+    if (prevDataDir === undefined) delete process.env.POWERPOINT_LIVE_DATA_DIR;
+    else process.env.POWERPOINT_LIVE_DATA_DIR = prevDataDir;
+    fs.rmSync(tmpDataDir, { recursive: true, force: true });
+  }
 });

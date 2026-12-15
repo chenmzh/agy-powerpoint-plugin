@@ -59,7 +59,7 @@ export const createSessionModel = () => ({
 
 export function transitionSession(state, ev) {
   const s = { ...state, pendingPermissions: new Set(state.pendingPermissions) };
-  const staleSession = ev.sessionId && s.sessionId && ev.sessionId !== s.sessionId;
+  const staleSession = Boolean(ev.sessionId && (!s.sessionId || ev.sessionId !== s.sessionId));
 
   switch (ev.type) {
     case "init":
@@ -381,4 +381,215 @@ export function computeSlideLayout(spec = {}, aspectRatio = "16:9", themeInput =
     primitives,
     siblingGroups,
   };
+}
+
+/* -------------------- Parallel Slide-Worker Lock Guardrail -------------------- */
+
+export const READ_ONLY_RPC_ACTIONS = new Set([
+  "get_status",
+  "get_deck_badge",
+  "get_deck_overview",
+  "get_slide_detail",
+  "get_selection",
+  "get_slide_image",
+  "export_slide_base64",
+  "inspect_slide_ooxml",
+  "read_table",
+  "get_masters",
+]);
+
+const SLIDE_SCOPED_WRITE_ACTIONS = new Set([
+  "update_shape_text",
+  "format_text_range",
+  "update_shape_geometry",
+  "update_shape_style",
+  "set_shape_zorder",
+  "update_table_cells",
+  "add_table",
+  "add_textbox",
+  "add_shape",
+  "add_line",
+  "add_image",
+  "group_shapes",
+  "delete_shape",
+]);
+
+/**
+ * Enforces slide-level write isolation for parallel slide-comment workers (`lockSlideId`).
+ * - Read actions are unrestricted so every worker can inspect full deck context/theme.
+ * - Slide write actions are pinned to `lockSlideId` (stripping drifting `slideIndex`) and reject foreign `slideId`.
+ * - Deck-wide destructive operations (`manage_slide` delete/move/add/duplicate, `insert_rich_slides` elsewhere) are rejected.
+ */
+export function enforceSlideLock(action, params = {}, lockSlideId = null) {
+  const lock = String(lockSlideId || "").trim();
+  if (!lock || READ_ONLY_RPC_ACTIONS.has(action)) {
+    return { allowed: true, params };
+  }
+  const p = params && typeof params === "object" ? { ...params } : {};
+
+  if (SLIDE_SCOPED_WRITE_ACTIONS.has(action)) {
+    if (p.slideId && String(p.slideId) !== lock) {
+      return {
+        allowed: false,
+        error: `Parallel slide worker is locked to slideId "${lock}"; refusing to mutate slideId "${p.slideId}".`,
+      };
+    }
+    delete p.slideIndex;
+    p.slideId = lock;
+    return { allowed: true, params: p };
+  }
+
+  if (action === "insert_rich_slides") {
+    if (p.insertAtStart) {
+      return {
+        allowed: false,
+        error: `Parallel slide worker is locked to slideId "${lock}"; insertAtStart is not allowed.`,
+      };
+    }
+    if (!p.replaceSlideId) {
+      return {
+        allowed: false,
+        error: `Parallel slide worker is locked to slideId "${lock}"; insert_rich_slides must set replaceSlideId="${lock}" (adding extra slides is restricted to the main conversation).`,
+      };
+    }
+    if (String(p.replaceSlideId) !== lock) {
+      return {
+        allowed: false,
+        error: `Parallel slide worker is locked to slideId "${lock}"; cannot replace slideId "${p.replaceSlideId}".`,
+      };
+    }
+    if (p.afterSlideId && String(p.afterSlideId) !== lock) {
+      return {
+        allowed: false,
+        error: `Parallel slide worker is locked to slideId "${lock}"; cannot insert after slideId "${p.afterSlideId}".`,
+      };
+    }
+    if (!Array.isArray(p.slides) || p.slides.length !== 1) {
+      return {
+        allowed: false,
+        error: `Parallel slide worker is locked to slideId "${lock}"; replaceSlideId must supply exactly 1 slide (got ${Array.isArray(p.slides) ? p.slides.length : 0}).`,
+      };
+    }
+    return { allowed: true, params: p };
+  }
+
+  if (action === "manage_slide") {
+    const op = String(p.operation || "").toLowerCase();
+    if (op !== "apply_layout" && op !== "select") {
+      return {
+        allowed: false,
+        error: `Parallel slide worker is locked to slideId "${lock}"; manage_slide("${op}") is restricted to the main conversation.`,
+      };
+    }
+    if (p.slideId && String(p.slideId) !== lock) {
+      return {
+        allowed: false,
+        error: `Parallel slide worker is locked to slideId "${lock}"; cannot run manage_slide("${op}") on "${p.slideId}".`,
+      };
+    }
+    delete p.slideIndex;
+    p.slideId = lock;
+    return { allowed: true, params: p };
+  }
+
+  return {
+    allowed: false,
+    error: `Parallel slide worker locked to slideId "${lock}" cannot execute "${action}".`,
+  };
+}
+
+/* -------------------- Multimodal Image Attachment Validator -------------------- */
+
+const ALLOWED_IMAGE_MIMES = new Map([
+  ["image/png", "png"],
+  ["image/jpeg", "jpg"],
+  ["image/jpg", "jpg"],
+  ["image/webp", "webp"],
+  ["image/gif", "gif"],
+]);
+
+function detectRasterMagic(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 12) return null;
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a) {
+    return "image/png";
+  }
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return "image/jpeg";
+  }
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38 && (buf[4] === 0x37 || buf[4] === 0x39) && buf[5] === 0x61) {
+    return "image/gif";
+  }
+  if (buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46 && buf[8] === 0x57 && buf[9] === 0x45 && buf[10] === 0x42 && buf[11] === 0x50) {
+    return "image/webp";
+  }
+  return null;
+}
+
+/**
+ * Strictly validates user-attached raster images from the sidebar composer:
+ * - Raster allowlist only (PNG/JPEG/WebP/GIF — rejects SVG/HTML/arbitrary blobs via BOTH MIME & magic bytes)
+ * - Caps count (default 6), per-image decoded size (default 8 MiB), and total size (default 20 MiB)
+ */
+export function validateAttachedImages(
+  rawImages,
+  { maxCount = 6, maxBytesPerImage = 8 * 1024 * 1024, maxTotalBytes = 20 * 1024 * 1024 } = {}
+) {
+  if (rawImages === undefined || rawImages === null) return [];
+  if (!Array.isArray(rawImages)) throw new Error("`images` must be an array.");
+  if (rawImages.length > maxCount) throw new Error(`Too many images attached (max ${maxCount} per message).`);
+
+  const out = [];
+  let totalBytes = 0;
+
+  for (let i = 0; i < rawImages.length; i++) {
+    const item = rawImages[i];
+    if (!item || typeof item !== "object") throw new Error(`Invalid image attachment at index ${i}.`);
+    const rawMime = String(item.mimeType || "").trim().toLowerCase();
+    const declaredExt = ALLOWED_IMAGE_MIMES.get(rawMime);
+    if (!declaredExt) {
+      throw new Error(`Unsupported image type "${item.mimeType || "unknown"}". Supported: PNG, JPEG, WebP, GIF.`);
+    }
+    let b64 = String(item.data || "").trim();
+    if (b64.startsWith("data:")) {
+      const comma = b64.indexOf(",");
+      b64 = comma >= 0 ? b64.slice(comma + 1).trim() : "";
+    }
+    b64 = b64.replace(/\s+/g, "");
+    if (!b64 || !/^[A-Za-z0-9+/]+=*$/.test(b64)) {
+      throw new Error(`Image attachment #${i + 1} has invalid base64 data.`);
+    }
+    const pad = b64.endsWith("==") ? 2 : b64.endsWith("=") ? 1 : 0;
+    const estBytes = Math.floor((b64.length * 3) / 4) - pad;
+    if (estBytes > maxBytesPerImage) {
+      throw new Error(`Image attachment #${i + 1} exceeds the ${Math.round(maxBytesPerImage / (1024 * 1024))} MB limit.`);
+    }
+    const buf = Buffer.from(b64, "base64");
+    if (buf.length > maxBytesPerImage) {
+      throw new Error(`Image attachment #${i + 1} exceeds the ${Math.round(maxBytesPerImage / (1024 * 1024))} MB limit.`);
+    }
+    const realMime = detectRasterMagic(buf);
+    if (!realMime) {
+      throw new Error(`Image attachment #${i + 1} failed raster signature verification (expected valid PNG, JPEG, WebP, or GIF).`);
+    }
+    totalBytes += buf.length;
+    if (totalBytes > maxTotalBytes) {
+      throw new Error(`Total attached image size exceeds ${Math.round(maxTotalBytes / (1024 * 1024))} MB.`);
+    }
+    const cleanName = String(item.name || `image_${i + 1}.${ALLOWED_IMAGE_MIMES.get(realMime)}`)
+      .replace(/[/\\<>:"|?*\x00-\x1f]/g, "_")
+      .trim()
+      .slice(0, 80) || `image_${i + 1}.${ALLOWED_IMAGE_MIMES.get(realMime)}`;
+
+    out.push({
+      name: cleanName,
+      mimeType: realMime,
+      ext: ALLOWED_IMAGE_MIMES.get(realMime),
+      data: buf.toString("base64"),
+      buffer: buf,
+      byteLength: buf.length,
+      width: Number.isFinite(Number(item.width)) && Number(item.width) > 0 ? Math.round(Number(item.width)) : null,
+      height: Number.isFinite(Number(item.height)) && Number(item.height) > 0 ? Math.round(Number(item.height)) : null,
+    });
+  }
+  return out;
 }
